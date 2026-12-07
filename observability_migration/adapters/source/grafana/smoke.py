@@ -53,16 +53,22 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Validate uploaded Kibana dashboards for query errors, layout overlaps, and optional screenshots."
     )
-    parser.add_argument("--kibana-url", default="http://localhost:5601")
+    parser.add_argument(
+        "--kibana-url",
+        default=os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or "http://localhost:5601",
+    )
     parser.add_argument(
         "--kibana-api-key",
-        default=os.getenv("KIBANA_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("KIBANA_API_KEY") or os.getenv("KEY") or "",
         help="API key for Kibana saved-object requests (defaults to KIBANA_API_KEY or KEY env var).",
     )
-    parser.add_argument("--es-url", default="http://localhost:9200")
+    parser.add_argument(
+        "--es-url",
+        default=os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or "http://localhost:9200",
+    )
     parser.add_argument(
         "--es-api-key",
-        default=os.getenv("ES_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("ES_API_KEY") or os.getenv("KEY") or "",
         help="API key for Elasticsearch runtime validation (defaults to ES_API_KEY or KEY env var).",
     )
     parser.add_argument("--space-id", default="")

@@ -181,6 +181,7 @@ def _evaluate_mixed_cluster_esql(
     body: dict[str, Any],
     *,
     bare_metrics: bool = False,
+    passthrough_labels: bool = False,
     cooccurring_labels: set[str] | None = None,
     enable_promql_command: bool = True,
 ) -> tuple[int, dict[str, Any]]:
@@ -223,10 +224,14 @@ def _evaluate_mixed_cluster_esql(
         row.append(24 if is_redis else 0)
         return 200, {"columns": cols, "values": [row]}
 
-    # 3. Native PROMQL command:
-    #    Elasticsearch PROMQL resolves bare label keys (`instance`, `db`, `cmd`,
-    #    `namespace`) against `labels.*`, and rejects backticked `labels.instance`
-    #    inside PromQL selectors; `service.instance.id` has no Redis series.
+    # 3. Native PROMQL command (matching verified ES 9.5.6 behavior):
+    #    - With `passthrough_labels=True` (`metrics-prometheus@mappings`
+    #      `labels: {type: passthrough}`), bare `instance`/`db`/`cmd` are
+    #      indexed and resolve directly.
+    #    - With `passthrough_labels=False` (non-passthrough `labels.*` /
+    #      `prometheus.labels.*`), bare matchers return 0 rows and bare `by(...)`
+    #      drops grouping columns; backticked `` `labels.*` `` + `| RENAME`
+    #      matches series and restores column names.
     if query.lstrip().startswith("PROMQL"):
         if not enable_promql_command:
             return 400, {
@@ -238,25 +243,55 @@ def _evaluate_mixed_cluster_esql(
                     return 400, {
                         "error": {"reason": f"Parameter [?{pname}] cannot be null"}
                     }
-        if "`labels." in query or "labels.instance" in query or "labels.db" in query:
-            return 400, {
-                "error": {"reason": f"Invalid PromQL label identifier in query: {query}"}
-            }
         if "service.instance.id" in query:
-            return 200, {"columns": [{"name": "@timestamp", "type": "date"}, {"name": "value", "type": "double"}], "values": []}
-        # Bare `redis_*` without `metrics.` prefix has no series unless `bare_metrics` is enabled.
+            return 200, {"columns": [{"name": "step", "type": "date"}, {"name": "value", "type": "double"}], "values": []}
         val_match = re.search(r"value=\((.+)\)", query, re.DOTALL)
         expr = val_match.group(1) if val_match else query
         if not bare_metrics and re.search(r"(?<![.\w])redis_[a-z_]+", expr):
-            return 200, {"columns": [{"name": "@timestamp", "type": "date"}, {"name": "value", "type": "double"}], "values": []}
-        if "by (db)" in query or "by(db)" in query:
+            return 200, {"columns": [{"name": "step", "type": "date"}, {"name": "value", "type": "double"}], "values": []}
+        # Native PROMQL resolves bare labels directly on `metrics-prometheus@mappings`
+        # (`not bare_metrics`) or when `passthrough_labels=True`; on `bare_metrics=True`
+        # without passthrough (`_compute_schema_profile is None`), bare `instance` is
+        # unindexed and must be rewritten to backticked `` `labels.instance` ``.
+        native_resolves_bare = passthrough_labels or (not bare_metrics)
+        if not native_resolves_bare and re.search(r"(?<![`.\w])instance\s*=~?", expr):
+            return 200, {"columns": [{"name": "step", "type": "date"}, {"name": "value", "type": "double"}], "values": []}
+        has_db_group = (
+            ("by (db" in query or "by(db" in query) if native_resolves_bare else False
+        ) or ("`labels.db`" in query and "RENAME `labels.db` AS db" in query)
+        has_inst_group = (
+            ("instance)" in query and "by (" in query) if native_resolves_bare else False
+        ) or ("`labels.instance`" in query and "RENAME `labels.instance` AS instance" in query)
+        has_cmd_group = (
+            ("by (cmd)" in query or "by(cmd)" in query) if native_resolves_bare else False
+        ) or ("`labels.cmd`" in query and "RENAME `labels.cmd` AS cmd" in query)
+        if has_db_group and has_inst_group:
             return 200, {
                 "columns": [
-                    {"name": "@timestamp", "type": "date"},
+                    {"name": "step", "type": "date"},
                     {"name": "db", "type": "keyword"},
-                    {"name": "value", "double": "double", "type": "double"},
+                    {"name": "instance", "type": "keyword"},
+                    {"name": "value", "type": "double"},
+                ],
+                "values": [[_TS_1, "db0", "redis-0:9121", 120.0], [_TS_2, "db0", "redis-0:9121", 125.0]],
+            }
+        if has_db_group:
+            return 200, {
+                "columns": [
+                    {"name": "step", "type": "date"},
+                    {"name": "db", "type": "keyword"},
+                    {"name": "value", "type": "double"},
                 ],
                 "values": [[_TS_1, "db0", 120.0], [_TS_2, "db0", 125.0]],
+            }
+        if has_cmd_group:
+            return 200, {
+                "columns": [
+                    {"name": "step", "type": "date"},
+                    {"name": "cmd", "type": "keyword"},
+                    {"name": "value", "type": "double"},
+                ],
+                "values": [[_TS_1, "get", 42.0], [_TS_2, "get", 44.0]],
             }
         return 200, {
             "columns": [
@@ -274,12 +309,12 @@ def _evaluate_mixed_cluster_esql(
             return 400, {"error": {"reason": "Found 1 problem\nline 1:1: Unknown column [redis_up]"}}
         if out_col in {"service.instance.id", "k8s.namespace.name"}:
             return 200, {"columns": [{"name": out_col, "type": "keyword"}], "values": [[".*"]]}
-        if out_col == "labels.namespace":
+        if out_col in {"labels.namespace", *(("namespace",) if passthrough_labels else ())}:
             return 200, {
                 "columns": [{"name": out_col, "type": "keyword"}],
                 "values": [[".*"], ["prod-redis"]],
             }
-        if out_col == "labels.instance" or out_col == "prometheus.labels.instance":
+        if out_col in {"labels.instance", "prometheus.labels.instance", *(("instance",) if passthrough_labels else ())}:
             if "k8s.namespace.name" in query or "service.instance.id" in query:
                 return 200, {"columns": [{"name": out_col, "type": "keyword"}], "values": [[".*"]]}
             return 200, {
@@ -296,11 +331,18 @@ def _evaluate_mixed_cluster_esql(
         return 200, {"columns": [{"name": out_col, "type": "keyword"}], "values": [[".*"]]}
 
     # 5. TS / ES|QL panel queries:
-    disallowed_bare = (
-        ("cmd", "db")
-        if bare_metrics
-        else ("cmd", "db", "redis_memory_used_bytes", "redis_memory_max_bytes", "redis_keyspace_hits_total")
-    )
+    if passthrough_labels:
+        disallowed_bare: tuple[str, ...] = (
+            ()
+            if bare_metrics
+            else ("redis_memory_used_bytes", "redis_memory_max_bytes", "redis_keyspace_hits_total")
+        )
+    else:
+        disallowed_bare = (
+            ("cmd", "db")
+            if bare_metrics
+            else ("cmd", "db", "redis_memory_used_bytes", "redis_memory_max_bytes", "redis_keyspace_hits_total")
+        )
     assigned_aliases = set(re.findall(r"\b([A-Za-z_]\w*)\s*=(?!=)", query))
     for bare_col in disallowed_bare:
         if bare_col in assigned_aliases:
@@ -317,7 +359,8 @@ def _evaluate_mixed_cluster_esql(
         split_field = folded_match.group(1) or folded_match.group(2) or ""
         labels_list = re.findall(r'"([^"]+)"', (re.search(r"EVAL\s+_series\s*=\s*\[([^\]]+)\]", query) or re.match("", "")).group(1) if re.search(r"EVAL\s+_series\s*=\s*\[([^\]]+)\]", query) else '"used", "max"')
         series_names = labels_list or ["used", "max"]
-        prefix = "redis-0:9121" if split_field in {"labels.instance", "prometheus.labels.instance"} else ""
+        valid_splits = {"labels.instance", "prometheus.labels.instance", *(("instance",) if passthrough_labels else ())}
+        prefix = "redis-0:9121" if split_field in valid_splits else ""
         values = [[_TS_1, f"{prefix} - {s}", 1048576.0 * (i + 1)] for i, s in enumerate(series_names)]
         return 200, {
             "columns": [
@@ -372,6 +415,7 @@ class _MixedClusterServer:
         self,
         *,
         bare_metrics: bool = False,
+        passthrough_labels: bool = False,
         custom_caps: dict[str, dict[str, Any]] | None = None,
         cooccurring_labels: set[str] | None = None,
         enable_promql_command: bool = True,
@@ -381,7 +425,15 @@ class _MixedClusterServer:
         self.alerting_rules_store: dict[str, dict[str, Any]] = {}
         self.queries: list[dict[str, Any]] = []
         self.caps: dict[str, dict[str, Any]] = dict(custom_caps or MIXED_CLUSTER_CAPS)
-        self.cooccurring_labels = cooccurring_labels
+        self.passthrough_labels = passthrough_labels
+        base_coocc = set(cooccurring_labels or _REDIS_COOCCURRING_LABELS)
+        if passthrough_labels:
+            for key, val in list(self.caps.items()):
+                if key.startswith("labels."):
+                    bare_lbl = key.removeprefix("labels.")
+                    self.caps.setdefault(bare_lbl, val)
+                    base_coocc.add(bare_lbl)
+        self.cooccurring_labels: set[str] | None = base_coocc
         self.enable_promql_command = enable_promql_command
         if bare_metrics and custom_caps is None:
             for key, val in list(MIXED_CLUSTER_CAPS.items()):
@@ -502,6 +554,7 @@ class _MixedClusterServer:
                     status, resp = _evaluate_mixed_cluster_esql(
                         body,
                         bare_metrics=bare_metrics,
+                        passthrough_labels=parent.passthrough_labels,
                         cooccurring_labels=parent.cooccurring_labels,
                         enable_promql_command=parent.enable_promql_command,
                     )
@@ -654,7 +707,8 @@ def test_live_mixed_cluster_migrates_uploads_and_smokes_clean(tmp_path: Path):
         assert "labels.cmd" in queries["Average Time Spent by Command / sec"], queries["Average Time Spent by Command / sec"]
         assert "labels.instance" in queries["Average Time Spent by Command / sec"], queries["Average Time Spent by Command / sec"]
 
-        # Native PROMQL panels keep bare label keys (`instance`, `db`) with `metrics.redis_*`
+        # Native PROMQL panels keep bare label keys on `prometheus_native` (`metrics.*` +
+        # `labels.*` passthrough) and NEVER leak `service.instance.id` or `k8s.namespace.name`.
         for title, q in queries.items():
             assert "service.instance.id" not in q, f"[{sub_name}] {title} leaked service.instance.id:\n{q}"
             assert "k8s.namespace.name" not in q, f"[{sub_name}] {title} leaked k8s.namespace.name:\n{q}"
@@ -875,18 +929,17 @@ def test_explicit_prometheus_native_profile_migrates_offline_and_smokes_clean(tm
         assert smoke_report["summary"]["dashboards_with_binding_gaps"] == 0, smoke_report
 
 
-def test_live_flat_metric_mixed_cluster_keeps_native_promql_labels_bare(tmp_path: Path):
-    """When a mixed cluster stores bare `redis_*` metrics + `labels.*` + OTel
-    `service.instance.id` (`_compute_schema_profile` is `None`, so `#448`
-    native PROMQL label rewrite is active), native PROMQL panels must still keep
-    bare label keys (`instance=~?instance`, `by (db)`) when co-occurrence resolves
-    to `labels.<label>` instead of emitting invalid `` `labels.instance` `` inside
-    PromQL selectors."""
+def test_live_passthrough_mixed_cluster_keeps_native_promql_labels_bare(tmp_path: Path):
+    """When a mixed cluster uses `labels: {type: passthrough}` (`passthrough_labels=True`,
+    matching ES `metrics-prometheus@mappings` where both bare `<label>` and
+    `labels.<label>` exist in `_field_caps`) alongside OTel `service.instance.id`,
+    native PROMQL panels keep bare label keys (`instance=~?instance`, `by (db, instance)`)
+    with no spurious `RENAME` pipes."""
     in_dir = _stage_redis_763(tmp_path)
     out_dir = tmp_path / "flat_mixed_out"
     smoke_path = out_dir / "smoke_report.json"
 
-    with _MixedClusterServer(bare_metrics=True) as cluster:
+    with _MixedClusterServer(bare_metrics=True, passthrough_labels=True) as cluster:
         proc = subprocess.run(
             [
                 sys.executable,
@@ -925,6 +978,65 @@ def test_live_flat_metric_mixed_cluster_keeps_native_promql_labels_bare(tmp_path
         if q.lstrip().startswith("PROMQL"):
             assert "`labels." not in q, f"{title} rewrote native PROMQL label key:\n{q}"
             assert "service.instance.id" not in q, f"{title} leaked service.instance.id:\n{q}"
+
+    smoke_report = json.loads(smoke_path.read_text())
+    assert smoke_report["summary"]["runtime_error_panels"] == 0, smoke_report
+    assert smoke_report["summary"]["null_series_panels"] == 0, smoke_report
+    assert smoke_report["summary"]["empty_controls"] == 0, smoke_report
+
+
+def test_live_nonpassthrough_mixed_cluster_rewrites_native_promql_labels_and_smokes_clean(
+    tmp_path: Path,
+):
+    """When a mixed cluster stores `labels.*` WITHOUT `type: passthrough`
+    (`passthrough_labels=False`, so bare `instance`/`db`/`cmd` are absent from
+    `_field_caps`), native PROMQL panels rewrite absent bare labels to backticked
+    `` `labels.*` `` (+ `| RENAME` on `by(...)`), never emit `service.instance.id`,
+    and pass post-upload `--smoke` cleanly."""
+    in_dir = _stage_redis_763(tmp_path)
+    out_dir = tmp_path / "nonpassthrough_mixed_out"
+    smoke_path = out_dir / "smoke_report.json"
+
+    with _MixedClusterServer(bare_metrics=True, passthrough_labels=False) as cluster:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "observability_migration.app.cli",
+                "migrate",
+                "--source",
+                "grafana",
+                "--input-mode",
+                "files",
+                "--input-dir",
+                str(in_dir),
+                "--output-dir",
+                str(out_dir),
+                "--assets",
+                "dashboards",
+                "--es-url",
+                cluster.url,
+                "--kibana-url",
+                cluster.url,
+                "--upload",
+                "--smoke",
+                "--smoke-output",
+                str(smoke_path),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+    native_file = next((out_dir / "dashboards" / "native").glob("*.native.json"))
+    native_payload = json.loads(native_file.read_text())["payload"]
+    queries = _collect_native_queries_by_title(native_payload)
+    for title, q in queries.items():
+        assert "service.instance.id" not in q, f"{title} leaked service.instance.id:\n{q}"
+    assert "`labels.instance`=~?instance" in queries["Clients"], queries["Clients"]
+    assert "`labels.db`" in queries["Total Items per DB"], queries["Total Items per DB"]
+    assert "RENAME `labels.db` AS db" in queries["Total Items per DB"], queries["Total Items per DB"]
 
     smoke_report = json.loads(smoke_path.read_text())
     assert smoke_report["summary"]["runtime_error_panels"] == 0, smoke_report
@@ -1053,8 +1165,6 @@ def test_multi_curated_pack_corpus_on_mixed_cluster_zero_otel_leakage(tmp_path: 
             for bad in forbidden_otel:
                 if bad in q:
                     leaks.append(f"{nf.name} :: panel '{title}' leaked {bad}:\n{q}")
-            if q.lstrip().startswith("PROMQL") and "`labels." in q:
-                leaks.append(f"{nf.name} :: native PROMQL panel '{title}' rewrote label to `labels.*`:\n{q}")
         for ctrl in payload.get("pinned_panels") or []:
             cq = str((ctrl.get("config") or {}).get("esql_query") or "")
             vname = str((ctrl.get("config") or {}).get("variable_name") or "")
@@ -1711,8 +1821,73 @@ def test_alerts_only_migration_on_mixed_cluster_resolves_labels_instance_e2e(tmp
     assert "service.instance.id" not in alerts_serialized, alerts_serialized
     uploaded_serialized = json.dumps(uploaded_rules)
     assert "service.instance.id" not in uploaded_serialized, uploaded_serialized
-    assert "max by (instance)" in uploaded_serialized, uploaded_serialized
+    assert "max by (`labels.instance`)" in uploaded_serialized, uploaded_serialized
+    assert "RENAME `labels.instance` AS instance" in uploaded_serialized, uploaded_serialized
     assert "labels.instance" in uploaded_serialized, uploaded_serialized
+
+
+def test_redis_763_cli_honors_canonical_elasticsearch_and_kibana_endpoint_env_vars(
+    tmp_path: Path,
+) -> None:
+    """When an operator exports ``ELASTICSEARCH_ENDPOINT``, ``KIBANA_ENDPOINT``,
+    and ``KEY`` (per ``docs/command-contract.md``) and runs ``obs-migrate migrate
+    --source grafana ... --upload`` without explicit ``--es-url`` / ``--kibana-url``
+    flags, schema discovery MUST still run against ``ELASTICSEARCH_ENDPOINT`` so
+    panels emit ``labels.instance`` instead of silently falling back offline to
+    ``service.instance.id``.
+    """
+    assert REDIS_763_PATH.is_file()
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    shutil.copy2(REDIS_763_PATH, in_dir / "redis_763.json")
+    out_dir = tmp_path / "env_only_out"
+
+    with _MixedClusterServer(
+        bare_metrics=True,
+        cooccurring_labels={"service.instance.id", "labels.instance"},
+    ) as cluster:
+        env = {
+            k: v
+            for k, v in __import__("os").environ.items()
+            if k not in {"ES_URL", "KIBANA_URL", "ES_API_KEY", "KIBANA_API_KEY"}
+        }
+        env["ELASTICSEARCH_ENDPOINT"] = cluster.url
+        env["KIBANA_ENDPOINT"] = cluster.url
+        env["KEY"] = "test-key"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "observability_migration.app.cli",
+                "migrate",
+                "--source",
+                "grafana",
+                "--input-mode",
+                "files",
+                "--input-dir",
+                str(in_dir),
+                "--output-dir",
+                str(out_dir),
+                "--assets",
+                "dashboards",
+                "--upload",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            f"CLI failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        assert len(cluster.dashboards_api_store) == 1
+        uploaded = next(iter(cluster.dashboards_api_store.values()))
+
+    serialized = json.dumps(uploaded)
+    assert "service.instance.id" not in serialized, serialized
+    assert "labels.instance" in serialized, serialized
+
 
 
 

@@ -348,8 +348,17 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help=_UPLOAD_ARTIFACT_DIR_HELP,
     )
-    upload_cmd.add_argument("--kibana-url", required=True)
-    upload_cmd.add_argument("--kibana-api-key", default="")
+    _kibana_env_url = os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or ""
+    _kibana_env_key = os.getenv("KIBANA_API_KEY") or os.getenv("KEY") or ""
+    _es_env_url = os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or ""
+    _es_env_key = os.getenv("ES_API_KEY") or os.getenv("KEY") or ""
+
+    upload_cmd.add_argument(
+        "--kibana-url",
+        default=_kibana_env_url,
+        required=not bool(_kibana_env_url),
+    )
+    upload_cmd.add_argument("--kibana-api-key", default=_kibana_env_key)
     upload_cmd.add_argument("--space-id", default="")
     upload_cmd.add_argument(
         "--es-url",
@@ -361,14 +370,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "modified. Omit to send the reviewed payload byte-for-byte."
         ),
     )
-    upload_cmd.add_argument("--es-api-key", default="", help="API key for --es-url")
+    upload_cmd.add_argument("--es-api-key", default=_es_env_key, help="API key for --es-url")
     _add_tls_arguments(upload_cmd)
 
     cluster_cmd = sub.add_parser("cluster", help="Manage target Kibana cluster")
     cluster_cmd.add_argument("action", choices=["list-dashboards", "ensure-data-views", "delete-dashboards", "detect-serverless"],
                              help="Cluster management action")
-    cluster_cmd.add_argument("--kibana-url", required=True)
-    cluster_cmd.add_argument("--kibana-api-key", default="")
+    cluster_cmd.add_argument(
+        "--kibana-url",
+        default=_kibana_env_url,
+        required=not bool(_kibana_env_url),
+    )
+    cluster_cmd.add_argument("--kibana-api-key", default=_kibana_env_key)
     cluster_cmd.add_argument("--space-id", default="")
     cluster_cmd.add_argument("--dashboard-ids", default="",
                              help="Comma-separated dashboard IDs (for delete-dashboards)")
@@ -387,9 +400,9 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Per-dashboard obs-migrate output directory (contains migration_report.json, ir/, and native/).",
     )
-    verify_cmd.add_argument("--kibana-url", default="", help="Kibana base URL (required for T4).")
-    verify_cmd.add_argument("--es-url", default="", help="Elasticsearch base URL (required for T5).")
-    verify_cmd.add_argument("--api-key", default="", help="Elastic API key (used for both Kibana and ES).")
+    verify_cmd.add_argument("--kibana-url", default=_kibana_env_url, help="Kibana base URL (required for T4).")
+    verify_cmd.add_argument("--es-url", default=_es_env_url, help="Elasticsearch base URL (required for T5).")
+    verify_cmd.add_argument("--api-key", default=_es_env_key, help="Elastic API key (used for both Kibana and ES).")
     verify_cmd.add_argument("--dashboard-id", default="", help="Kibana saved-object id (required for T4/T5).")
     verify_cmd.add_argument("--space", default="default", help="Kibana space (default: default).")
     verify_cmd.add_argument(
@@ -520,8 +533,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "(or remediation fails)."
         ),
     )
-    audit_rules_cmd.add_argument("--kibana-url", required=True)
-    audit_rules_cmd.add_argument("--kibana-api-key", default="")
+    audit_rules_cmd.add_argument(
+        "--kibana-url",
+        default=_kibana_env_url,
+        required=not bool(_kibana_env_url),
+    )
+    audit_rules_cmd.add_argument("--kibana-api-key", default=_kibana_env_key)
     audit_rules_cmd.add_argument("--space-id", default="")
     audit_rules_cmd.add_argument("--per-page", type=int, default=100, help="Rules to fetch per page.")
     audit_rules_cmd.add_argument("--max-pages", type=int, default=20, help="Maximum pages to fetch.")
@@ -545,8 +562,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "unreachable, 1 when any delete fails, and 0 otherwise."
         ),
     )
-    delete_rules_cmd.add_argument("--kibana-url", required=True)
-    delete_rules_cmd.add_argument("--kibana-api-key", default="")
+    delete_rules_cmd.add_argument(
+        "--kibana-url",
+        default=_kibana_env_url,
+        required=not bool(_kibana_env_url),
+    )
+    delete_rules_cmd.add_argument("--kibana-api-key", default=_kibana_env_key)
     delete_rules_cmd.add_argument("--space-id", default="")
     delete_rules_cmd.add_argument("--per-page", type=int, default=100, help="Rules to fetch per page.")
     delete_rules_cmd.add_argument("--max-pages", type=int, default=20, help="Maximum pages to fetch.")
@@ -579,8 +600,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Comparison JSON path written by an alert-capable migration run. "
              "Repeat to verify payloads from multiple reports.",
     )
-    verify_alert_rules_cmd.add_argument("--kibana-url", required=True)
-    verify_alert_rules_cmd.add_argument("--kibana-api-key", default="")
+    verify_alert_rules_cmd.add_argument(
+        "--kibana-url",
+        default=_kibana_env_url,
+        required=not bool(_kibana_env_url),
+    )
+    verify_alert_rules_cmd.add_argument("--kibana-api-key", default=_kibana_env_key)
     verify_alert_rules_cmd.add_argument("--space-id", default="")
     verify_alert_rules_cmd.add_argument(
         "--limit", type=int, default=0,
@@ -1310,6 +1335,52 @@ def _run_datadog_migration(args: Any) -> None:
     datadog_main()
 
 
+def _warn_unverified_target_bindings_on_upload(input_dir: Path) -> None:
+    """Warn when ``obs-migrate upload`` deploys artifacts whose label fields were
+    never verified against target telemetry (e.g. an offline ``migrate`` run that
+    guessed OTel ``service.instance.id``).
+    """
+    from observability_migration.core import target_binding
+
+    report_candidates = [input_dir / "migration_report.json"]
+    if input_dir.name == "native":
+        report_candidates.append(input_dir.parent / "migration_report.json")
+    report_path = next((p for p in report_candidates if p.is_file()), None)
+    if report_path is None:
+        return
+    try:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    bindings: list[dict[str, Any]] = []
+    for dash in payload.get("dashboards") or []:
+        if not isinstance(dash, dict):
+            continue
+        for panel in dash.get("panels") or []:
+            if not isinstance(panel, dict) or panel.get("grafana_type") == "row":
+                continue
+            tb = panel.get("target_binding")
+            if isinstance(tb, dict) and tb:
+                bindings.append(tb)
+        for cb in dash.get("control_bindings") or []:
+            if isinstance(cb, dict) and cb:
+                bindings.append(cb)
+    if not bindings:
+        return
+    counts = target_binding.count_statuses(bindings)
+    if counts.get("guessed", 0) + counts.get("missing", 0) <= 0:
+        return
+    examples = target_binding.unverified_examples(bindings)
+    sample = f" (e.g. {'; '.join(examples)})" if examples else ""
+    print(
+        f"  warning: uploaded artifact(s) contain unverified target label bindings{sample}.\n"
+        "           Re-run `obs-migrate migrate` with `--es-url` (or `--field-profile` "
+        "matching your ingest) before uploading so label fields match target telemetry."
+    )
+
+
 def _run_upload(args: Any) -> None:
     """Deploy a dashboard artifact directory to Kibana via the typed Dashboards API."""
     input_dir = Path(getattr(args, "artifact_dir", "") or "")
@@ -1378,6 +1449,7 @@ def _run_upload(args: Any) -> None:
                 "filter(s); affected panels may query a broader dataset than the source",
                 file=sys.stderr,
             )
+    _warn_unverified_target_bindings_on_upload(input_dir)
     panels_dropped = int(upload_payload["summary"].get("panels_dropped", 0) or 0)
     if panels_dropped:
         print(

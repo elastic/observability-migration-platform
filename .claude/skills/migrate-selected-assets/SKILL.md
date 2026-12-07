@@ -151,17 +151,27 @@ Add the target endpoints you have, re-run Step 1 with live validation, then uplo
 ```bash
 export ELASTICSEARCH_ENDPOINT="https://...es..." KIBANA_ENDPOINT="https://...kbn..." KEY="<api-key>"
 
-# Dashboards: re-run Step 1 appending live discovery, review native artifacts, then upload:
-#   ...append: --es-url "$ELASTICSEARCH_ENDPOINT" --es-api-key "$KEY"
-#   Review: selected_out/dashboards/native/*.native.json  (upload payload; edits honored)
-#           selected_out/dashboards/ir/*.ir.json          (translator decisions; inspection-only)
+# Dashboards: re-run Step 1 with live Elasticsearch discovery before uploading so label
+# fields resolve against real target telemetry, then review native artifacts and upload:
+obs-migrate migrate \
+  --source grafana \
+  --input-mode files \
+  --input-dir ./selected_dashboards \
+  --output-dir selected_out \
+  --assets dashboards \
+  --data-view "metrics-*" \
+  --esql-index "metrics-*" \
+  --es-url "$ELASTICSEARCH_ENDPOINT" \
+  --es-api-key "$KEY"
+# Review: selected_out/dashboards/native/*.native.json  (upload payload; edits honored)
+#         selected_out/dashboards/ir/*.ir.json          (translator decisions; inspection-only)
 obs-migrate upload \
   --artifact-dir selected_out/dashboards \
   --kibana-url "$KIBANA_ENDPOINT" \
   --kibana-api-key "$KEY"
 
-# Or one-shot migrate+upload (same Kibana flags + --upload on migrate):
-# obs-migrate migrate … --kibana-url "$KIBANA_ENDPOINT" --kibana-api-key "$KEY" --upload
+# Or one-shot migrate+upload (include --es-url + Kibana flags + --upload on migrate):
+# obs-migrate migrate … --es-url "$ELASTICSEARCH_ENDPOINT" --es-api-key "$KEY" --kibana-url "$KIBANA_ENDPOINT" --kibana-api-key "$KEY" --upload
 
 # Alerts (selected): create the rules in one shot, disabled + tagged:
 obs-migrate migrate \

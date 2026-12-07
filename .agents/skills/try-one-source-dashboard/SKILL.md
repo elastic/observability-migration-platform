@@ -75,10 +75,18 @@ For a real side-by-side you want the dashboard **in Kibana**, ideally validated 
 ```bash
 export ELASTICSEARCH_ENDPOINT="https://...es..." KIBANA_ENDPOINT="https://...kbn..." KEY="<api-key>"
 
-# Re-run Step 1 with live target discovery / query validation:
-#   ...append: --es-url "$ELASTICSEARCH_ENDPOINT" --es-api-key "$KEY"
-#   (Grafana uses native PromQL by default; with --es-url it verifies target
-#    support and downgrades to ES|QL translation if unsupported)
+# Re-run Step 1 against live Elasticsearch first so label fields (e.g. labels.instance vs
+# service.instance.id) and native PromQL support resolve against real target telemetry:
+obs-migrate migrate \
+  --source grafana \
+  --input-mode files \
+  --input-dir ./one_dashboard \
+  --output-dir try_one_out \
+  --assets dashboards \
+  --data-view "metrics-*" \
+  --esql-index "metrics-*" \
+  --es-url "$ELASTICSEARCH_ENDPOINT" \
+  --es-api-key "$KEY"
 
 # Review native artifacts, then upload via the typed Dashboards API:
 #   try_one_out/dashboards/native/*.native.json
@@ -88,7 +96,7 @@ obs-migrate upload \
   --kibana-api-key "$KEY"
 ```
 
-Optional one-shot: append `--upload --kibana-url … --kibana-api-key …` to the Step 1 `migrate` command instead of a separate `upload` (same typed Dashboards API path). Prefer the two-step flow when the user wants to review `native/*.native.json` first.
+Optional one-shot: append `--es-url "$ELASTICSEARCH_ENDPOINT" --es-api-key "$KEY" --kibana-url "$KIBANA_ENDPOINT" --kibana-api-key "$KEY" --upload` to the Step 1 `migrate` command instead of a separate `upload` (same typed Dashboards API path). Prefer the two-step flow when the user wants to review `native/*.native.json` first.
 
 - `upload` reads the **persisted native** payloads under `native/` and sends them byte-for-byte through the typed Dashboards API — that is the only input it accepts. Review `native/*.native.json` (and `ir/*.ir.json`) before uploading.
 - Adding `--es-url` during Step 1 turns on live target field discovery and emitted-query validation; without it the run stays in offline analysis and panels may look empty for lack of data, not because the translation is wrong.

@@ -835,19 +835,46 @@ class SchemaResolver:
                 if not self._field_cache or field_name in self._field_cache:
                     return field_name, "profile_plan"
             return candidates[0], "profile_plan"
+        # On a mixed cluster where co-occurrence returned 0 rows (or errored)
+        # so `_resolve_label_scoped_to_metric` could not break ties, prefer a
+        # live-verified `labels.<x>` / `prometheus.labels.<x>` field BEFORE
+        # falling back to an unrelated index-global OTel `_discovered_mappings`
+        # entry (`service.instance.id` from another stream) whenever:
+        #   - `--field-profile auto` was requested, OR
+        #   - `--field-profile` was left implicit and `metric_field` is already
+        #     a live Prometheus-namespaced metric (`metrics.*` / `prometheus.*`).
+        if self.has_field_capabilities():
+            metric_str = str(metric_field or "")
+            if self._field_profile == "auto":
+                ns_candidates: tuple[str, ...] = (
+                    f"labels.{label}",
+                    f"prometheus.labels.{label}",
+                )
+            elif (
+                not self._field_profile_explicit
+                and metric_str in (self._field_cache or {})
+                and (
+                    label in self._discovered_mappings
+                    or bool(
+                        self._candidate_fields(label)
+                        and self._candidate_fields(label)[0] != label
+                    )
+                )
+            ):
+                if metric_str.startswith("metrics."):
+                    ns_candidates = (f"labels.{label}",)
+                elif metric_str.startswith("prometheus."):
+                    ns_candidates = (f"prometheus.labels.{label}",)
+                else:
+                    ns_candidates = ()
+            else:
+                ns_candidates = ()
+            for ns_field in ns_candidates:
+                if self.is_searchable_field(ns_field) or self.is_aggregatable_field(ns_field):
+                    return ns_field, "live_caps"
         # Otherwise, fall back to OTEL/Prometheus normalization candidates.
         if label in self._discovered_mappings:
             return self._discovered_mappings[label], "discovered"
-        # Under `--field-profile auto` on a mixed cluster (where `_field_caps`
-        # could not prove a single pure Prometheus layout and fell back to
-        # `otel`), still honor a live-verified `labels.<x>` /
-        # `prometheus.labels.<x>` field over emitting an unverified OTel guess.
-        # Default/explicit `otel` keeps plan→verify (`schema.py:412`) so metrics
-        # and labels never split across layouts without co-occurrence evidence.
-        if self.has_field_capabilities() and self._field_profile == "auto":
-            for ns_field in (f"labels.{label}", f"prometheus.labels.{label}"):
-                if self.is_searchable_field(ns_field) or self.is_aggregatable_field(ns_field):
-                    return ns_field, "live_caps"
         # Reaching here, the source label is absent from the target's live
         # capabilities (or discovery never ran) and no known profile applies, so
         # whatever field we emit below is an unverified guess that may not match

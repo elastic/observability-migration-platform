@@ -17,9 +17,9 @@ lifecycle, repo-oriented validation CLIs, and the test suite — live in
 
 | Variable | Required for | Notes |
 |---|---|---|
-| `ELASTICSEARCH_ENDPOINT` or `ES_URL` | live validate, upload smoke, `seed-sample-data` / `compare` / `verify` | Elasticsearch URL |
+| `ELASTICSEARCH_ENDPOINT` or `ES_URL` | live schema resolution (`migrate`), live validate, upload smoke, `seed-sample-data` / `compare` / `verify` | Elasticsearch URL |
 | `KIBANA_ENDPOINT` or `KIBANA_URL` | upload, cluster commands, smoke | Kibana URL |
-| `KEY` or `ES_API_KEY` | authenticated ES/Kibana operations | API key |
+| `KEY` or `ES_API_KEY` / `KIBANA_API_KEY` | authenticated ES/Kibana operations | API key |
 | `DD_API_KEY` / `DD_APP_KEY` | Datadog API extraction / verification | can also load via `--env-file` |
 
 Preferred variable names in this repo are `ELASTICSEARCH_ENDPOINT`,
@@ -1397,7 +1397,12 @@ on disk is not modified:
   1 ms, so one rare spike in the sample cannot keep an axis of "0 ms" ticks; a
   gauge or metric tile switches only under 1 ms.
 
-Without `--es-url` the reviewed payload is sent byte-for-byte.
+Without `--es-url` the reviewed payload is sent byte-for-byte. If the adjacent
+`migration_report.json` records unverified (`guessed` or `missing`)
+`target_binding` entries from an offline `migrate` run, `obs-migrate upload`
+prints a `WARNING:` naming the unverified label/metric bindings and reminding
+you to re-run `obs-migrate migrate` with `--es-url` (or an explicit
+`--field-profile`) before uploading to a live cluster.
 
 Accepted input shapes:
 

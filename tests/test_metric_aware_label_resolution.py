@@ -1180,7 +1180,7 @@ class TestNativePromQLLabelResolutionMixedCluster(unittest.TestCase):
         self.assertIsNone(res.schema_profile())
         return res
 
-    def test_prometheus_labels_prefix_kept_bare_without_spurious_rename(self):
+    def test_passthrough_labels_kept_bare_without_spurious_rename(self):
         from observability_migration.adapters.source.grafana.panels import (
             _resolve_native_promql_label_fields,
             _unresolvable_native_promql_labels,
@@ -1188,16 +1188,18 @@ class TestNativePromQLLabelResolutionMixedCluster(unittest.TestCase):
         )
 
         kw = {"keyword": {"type": "keyword", "aggregatable": True, "searchable": True}}
+        # Real ES `metrics-prometheus@mappings` (`labels: {type: passthrough}`)
+        # exposes BOTH bare `<label>` and `labels.<label>` in `_field_caps`.
         resolver = self._flat_mixed_resolver(
             extra_fields={
-                "prometheus.labels.instance": kw,
-                "prometheus.labels.cmd": kw,
+                "instance": kw,
+                "cmd": kw,
             },
             extra_cooccurrence={
-                ("redis_commands_total", "labels.instance"): False,
-                ("redis_commands_total", "labels.cmd"): False,
-                ("redis_commands_total", "prometheus.labels.instance"): True,
-                ("redis_commands_total", "prometheus.labels.cmd"): True,
+                ("redis_commands_total", "instance"): True,
+                ("redis_commands_total", "cmd"): True,
+                ("redis_commands_total", "labels.instance"): True,
+                ("redis_commands_total", "labels.cmd"): True,
             },
         )
         expr = 'sum by (instance, cmd) (rate(redis_commands_total{instance=~"redis.*"}[5m]))'
@@ -1214,8 +1216,43 @@ class TestNativePromQLLabelResolutionMixedCluster(unittest.TestCase):
             resolver=resolver,
         )
         self.assertNotIn("service.instance.id", native_q)
-        self.assertNotIn("prometheus.labels.instance", native_q)
+        self.assertNotIn("`labels.instance`", native_q)
         self.assertNotIn("RENAME", native_q)
+
+    def test_nonpassthrough_labels_rewritten_and_renamed_when_bare_label_absent(self):
+        from observability_migration.adapters.source.grafana.panels import (
+            _resolve_native_promql_label_fields,
+            _unresolvable_native_promql_labels,
+            build_native_promql_query,
+        )
+
+        # Non-passthrough `metrics-*-*` / `prometheus.labels.*` streams on a mixed
+        # cluster do NOT have bare `instance` or `cmd` in `_field_caps`; ES 9.x
+        # PROMQL requires backticked `` `labels.*` `` / `` `prometheus.labels.*` ``
+        # + `| RENAME` to match series and preserve `by(...)` columns.
+        resolver = self._flat_mixed_resolver()
+        expr = 'sum by (instance, cmd) (rate(redis_commands_total{instance=~"redis.*"}[5m]))'
+        rewritten, rename_map = _resolve_native_promql_label_fields(
+            expr, resolver, metric_field="redis_commands_total"
+        )
+        self.assertIn("`labels.instance`", rewritten)
+        self.assertIn("`labels.cmd`", rewritten)
+        self.assertEqual(
+            rename_map,
+            {"labels.instance": "instance", "labels.cmd": "cmd"},
+        )
+        self.assertEqual(_unresolvable_native_promql_labels(expr, resolver), [])
+
+        native_q = build_native_promql_query(
+            expr,
+            index="metrics-*",
+            resolver=resolver,
+        )
+        self.assertNotIn("service.instance.id", native_q)
+        self.assertIn('`labels.instance`=~"redis.*"', native_q)
+        self.assertIn("sum by (`labels.instance`, `labels.cmd`)", native_q)
+        self.assertIn("| RENAME `labels.instance` AS instance", native_q)
+        self.assertIn("| RENAME `labels.cmd` AS cmd", native_q)
 
     def test_otel_metric_on_same_mixed_cluster_still_rewrites_and_renames(self):
         from observability_migration.adapters.source.grafana.panels import (
@@ -1466,7 +1503,37 @@ class TestSchemaResolverMixedClusterEdgeCases(unittest.TestCase):
         res._build_discovered_mappings()
         # Probe returns None -> falls back without raising an exception.
         resolved = res.resolve_label("instance", metric_field="metrics.redis_up")
-        self.assertIn(resolved, {"labels.instance", "service.instance.id"})
+        self.assertEqual(resolved, "labels.instance")
+
+    def test_zero_doc_mixed_cluster_prefers_live_labels_over_discovered_otel_mapping(self):
+        kw = {"keyword": {"type": "keyword", "aggregatable": True, "searchable": True}}
+        dbl = {"double": {"type": "double", "aggregatable": True}}
+        fields = {
+            "service.instance.id": kw,
+            "labels.instance": kw,
+            "metrics.redis_up": dbl,
+        }
+        zero_cooc = {
+            ("metrics.redis_up", "labels.instance"): False,
+            ("metrics.redis_up", "service.instance.id"): False,
+        }
+        for prof, explicit in (("auto", True), ("otel", False)):
+            res = SchemaResolver(
+                RulePackConfig(),
+                es_url="https://es",
+                index_pattern="metrics-*",
+                field_profile=prof,
+                field_profile_explicit=explicit,
+            )
+            res._discovery_attempted = True
+            res._discovery_status = "ok"
+            res._field_cache = dict(fields)
+            res._cooccurrence_cache = dict(zero_cooc)
+            res._build_discovered_mappings()
+            self.assertEqual(
+                res.resolve_label("instance", metric_field="metrics.redis_up"),
+                "labels.instance",
+            )
 
 
 class TestTranslatorFamiliesMixedClusterMetricScope(unittest.TestCase):

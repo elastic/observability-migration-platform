@@ -2407,17 +2407,39 @@ def _native_promql_label_rewrite_applies(resolver):
     return not any(profile in named_prometheus_plans for profile in profiles)
 
 
-def _native_promql_effective_label_key(label, resolved):
+def _native_promql_bare_label_indexed(label, resolver):
+    """True unless live caps authoritatively prove bare *label* is absent.
+
+    Elasticsearch's ``metrics-prometheus@mappings`` maps ``labels`` with
+    ``"type": "passthrough"``, which exposes both bare ``<label>`` and
+    ``labels.<label>`` in ``_field_caps``. Non-passthrough streams
+    (e.g. ``metrics-*-*`` / ``prometheus.labels.*``) only expose the
+    namespaced field, so native ``PROMQL`` must rewrite ``<label>`` to
+    `` `labels.<label>` `` / `` `prometheus.labels.<label>` `` (plus
+    ``RENAME`` on ``by(…)``) when ``field_exists(label) is False``.
+    """
+    field_exists_fn = getattr(resolver, "field_exists", None)
+    if not callable(field_exists_fn):
+        return True
+    return field_exists_fn(label) is not False
+
+
+def _native_promql_effective_label_key(label, resolved, resolver=None):
     """Return the label key native PROMQL will actually emit for *resolved*.
 
-    Elasticsearch's PROMQL command resolves bare keys against ``labels.*`` and
-    ``prometheus.labels.*`` on its own, so ``_resolve_native_promql_label_fields``
-    leaves all three shapes bare as *label*. Two metrics that resolve to e.g.
-    ``instance`` and ``labels.instance`` therefore share one native key and do
-    not conflict.
+    When ``labels`` uses ``"type": "passthrough"`` (bare *label* exists in
+    ``_field_caps``), ``_resolve_native_promql_label_fields`` leaves
+    ``labels.<label>`` / ``prometheus.labels.<label>`` bare as *label*, so two
+    metrics resolving to ``instance`` and ``labels.instance`` share one native
+    key and do not conflict. When bare *label* is provably absent from live
+    caps, the namespaced field is emitted backticked instead.
     """
-    if resolved in (label, f"labels.{label}", f"prometheus.labels.{label}"):
+    if resolved == label:
         return label
+    if resolved in (f"labels.{label}", f"prometheus.labels.{label}"):
+        if _native_promql_bare_label_indexed(label, resolver):
+            return label
+        return resolved
     return resolved
 
 
@@ -2440,7 +2462,7 @@ def _conflicting_native_promql_labels(expr, resolver):
         )
         effective_keys = []
         for resolved_field in resolved_fields:
-            key = _native_promql_effective_label_key(label, resolved_field)
+            key = _native_promql_effective_label_key(label, resolved_field, resolver)
             if key and key not in effective_keys:
                 effective_keys.append(key)
         if len(effective_keys) > 1:
@@ -2502,11 +2524,14 @@ def _resolve_native_promql_label_fields(expr, resolver, metric_field=None):
             resolved = resolve_fn(label, metric_field=metric_field)
         except Exception:
             return label
-        # Elasticsearch's PROMQL command resolves bare matcher and grouping keys
-        # against `labels.<label>` / `prometheus.labels.<label>` automatically;
-        # keep them bare even on mixed clusters where `_compute_schema_profile`
-        # is `None` and #448 rewriting is active.
-        if not resolved or resolved in (label, f"labels.{label}", f"prometheus.labels.{label}"):
+        # Keep `labels.<label>` / `prometheus.labels.<label>` bare only when
+        # the bare label is indexed (e.g. `labels: {type: passthrough}` in
+        # `metrics-prometheus@mappings`) or caps are inconclusive. When live
+        # caps prove bare `<label>` is absent, Elasticsearch's PROMQL command
+        # requires the backticked namespaced field (+ `RENAME` on `by(...)`).
+        if not resolved or resolved == label:
+            return label
+        if resolved in (f"labels.{label}", f"prometheus.labels.{label}") and _native_promql_bare_label_indexed(label, resolver):
             return label
         if in_grouping:
             rename_map[resolved] = label
@@ -2718,7 +2743,12 @@ def _unresolvable_native_promql_labels(expr, resolver):
         if len(resolved_fields) != 1:
             continue
         resolved = resolved_fields[0]
-        if resolved in (label, f"labels.{label}", f"prometheus.labels.{label}"):
+        if resolved == label:
+            continue
+        if (
+            resolved in (f"labels.{label}", f"prometheus.labels.{label}")
+            and _native_promql_bare_label_indexed(label, resolver)
+        ):
             continue
         if field_exists_fn(resolved) is False:
             absent.append((label, resolved))

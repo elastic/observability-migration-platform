@@ -144,8 +144,24 @@ from .verification import annotate_results_with_verification, save_verification_
 GRAFANA_URL = os.getenv("GRAFANA_URL", "http://localhost:3000")
 GRAFANA_USER = os.getenv("GRAFANA_USER", "admin")
 GRAFANA_PASS = os.getenv("GRAFANA_PASS", "admin")
-KIBANA_URL = os.getenv("KIBANA_URL", "")
-ES_URL = os.getenv("ES_URL", "")
+KIBANA_URL = os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or ""
+ES_URL = os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or ""
+
+
+def _default_es_url() -> str:
+    return os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or ""
+
+
+def _default_kibana_url() -> str:
+    return os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or ""
+
+
+def _default_es_api_key() -> str:
+    return os.getenv("ES_API_KEY") or os.getenv("KEY") or ""
+
+
+def _default_kibana_api_key() -> str:
+    return os.getenv("KIBANA_API_KEY") or os.getenv("KEY") or ""
 
 
 def _env_truthy_default(name: str) -> bool:
@@ -237,8 +253,8 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument(
         "--es-url",
-        default=ES_URL,
-        help="Elasticsearch URL for schema discovery and query validation",
+        default=_default_es_url(),
+        help="Elasticsearch URL for schema discovery and query validation (defaults to ELASTICSEARCH_ENDPOINT or ES_URL)",
     )
     parser.add_argument(
         "--control-schema",
@@ -250,7 +266,7 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument(
         "--es-api-key",
-        default=os.getenv("ES_API_KEY", os.getenv("KEY", "")),
+        default=_default_es_api_key(),
         help="API key for Elasticsearch (defaults to ES_API_KEY or KEY env var)",
     )
     parser.add_argument(
@@ -473,15 +489,15 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument(
         "--kibana-url",
-        default=KIBANA_URL,
+        default=_default_kibana_url(),
         help=(
             "Optional Kibana URL for target-version detection and upload "
-            "(defaults to KIBANA_URL; required with --upload)"
+            "(defaults to KIBANA_ENDPOINT or KIBANA_URL; required with --upload)"
         ),
     )
     parser.add_argument(
         "--kibana-api-key",
-        default=os.getenv("KIBANA_API_KEY", os.getenv("KEY", "")),
+        default=_default_kibana_api_key(),
         help="Kibana API key for upload (defaults to KIBANA_API_KEY or KEY env var)",
     )
     parser.add_argument(

@@ -1990,5 +1990,171 @@ class TestDoctorSubcommand(unittest.TestCase):
         self.assertIn("Prefer this `obs-migrate` entry point", help_text)
 
 
+class CanonicalEnvVarDefaultsTests(unittest.TestCase):
+    """Canonical ELASTICSEARCH_ENDPOINT / KIBANA_ENDPOINT / KEY env defaults."""
+
+    def test_grafana_parse_args_reads_canonical_endpoints_and_key_from_env(self):
+        from observability_migration.adapters.source.grafana import cli as grafana_cli
+
+        env = {
+            "ELASTICSEARCH_ENDPOINT": "https://es.canonical.example:9200",
+            "KIBANA_ENDPOINT": "https://kb.canonical.example:5601",
+            "KEY": "canonical-api-key",
+            "ES_URL": "",
+            "KIBANA_URL": "",
+            "ES_API_KEY": "",
+            "KIBANA_API_KEY": "",
+        }
+        with mock.patch.dict("os.environ", env, clear=False):
+            args = grafana_cli.parse_args([])
+        self.assertEqual(args.es_url, "https://es.canonical.example:9200")
+        self.assertEqual(args.kibana_url, "https://kb.canonical.example:5601")
+        self.assertEqual(args.es_api_key, "canonical-api-key")
+        self.assertEqual(args.kibana_api_key, "canonical-api-key")
+
+    def test_grafana_parse_args_falls_back_to_es_url_and_kibana_url_aliases(self):
+        from observability_migration.adapters.source.grafana import cli as grafana_cli
+
+        env = {
+            "ELASTICSEARCH_ENDPOINT": "",
+            "KIBANA_ENDPOINT": "",
+            "ES_URL": "https://es.alias.example:9200",
+            "KIBANA_URL": "https://kb.alias.example:5601",
+            "ES_API_KEY": "es-alias-key",
+            "KIBANA_API_KEY": "kb-alias-key",
+            "KEY": "ignored-fallback-key",
+        }
+        with mock.patch.dict("os.environ", env, clear=False):
+            args = grafana_cli.parse_args([])
+        self.assertEqual(args.es_url, "https://es.alias.example:9200")
+        self.assertEqual(args.kibana_url, "https://kb.alias.example:5601")
+        self.assertEqual(args.es_api_key, "es-alias-key")
+        self.assertEqual(args.kibana_api_key, "kb-alias-key")
+
+    def test_smoke_parse_args_reads_canonical_endpoints_and_key(self):
+        from observability_migration.adapters.source.grafana import smoke as grafana_smoke
+
+        env = {
+            "ELASTICSEARCH_ENDPOINT": "https://es.smoke.example:9200",
+            "KIBANA_ENDPOINT": "https://kb.smoke.example:5601",
+            "KEY": "smoke-key",
+            "ES_URL": "",
+            "KIBANA_URL": "",
+            "ES_API_KEY": "",
+            "KIBANA_API_KEY": "",
+        }
+        with (
+            mock.patch.dict("os.environ", env, clear=False),
+            mock.patch.object(sys, "argv", ["grafana-validate-uploaded"]),
+        ):
+            args = grafana_smoke.parse_args()
+        self.assertEqual(args.es_url, "https://es.smoke.example:9200")
+        self.assertEqual(args.kibana_url, "https://kb.smoke.example:5601")
+        self.assertEqual(args.es_api_key, "smoke-key")
+        self.assertEqual(args.kibana_api_key, "smoke-key")
+
+    def test_obs_migrate_kibana_subcommands_accept_kibana_endpoint_and_key_env(self):
+        env = {
+            "KIBANA_ENDPOINT": "https://kb.env.example:5601",
+            "ELASTICSEARCH_ENDPOINT": "https://es.env.example:9200",
+            "KEY": "env-shared-key",
+            "KIBANA_URL": "",
+            "ES_URL": "",
+            "KIBANA_API_KEY": "",
+            "ES_API_KEY": "",
+        }
+        with mock.patch.dict("os.environ", env, clear=False):
+            parser = app_cli._build_parser()
+            up = parser.parse_args(["upload", "--artifact-dir", "/tmp/out/dashboards"])
+            self.assertEqual(up.kibana_url, "https://kb.env.example:5601")
+            self.assertEqual(up.kibana_api_key, "env-shared-key")
+            # upload --es-url intentionally stays empty unless explicitly passed
+            self.assertEqual(up.es_url, "")
+            self.assertEqual(up.es_api_key, "env-shared-key")
+
+            cl = parser.parse_args(["cluster", "list-dashboards"])
+            self.assertEqual(cl.kibana_url, "https://kb.env.example:5601")
+            self.assertEqual(cl.kibana_api_key, "env-shared-key")
+
+            au = parser.parse_args(["audit-rules"])
+            self.assertEqual(au.kibana_url, "https://kb.env.example:5601")
+            self.assertEqual(au.kibana_api_key, "env-shared-key")
+
+            dl = parser.parse_args(["delete-rules"])
+            self.assertEqual(dl.kibana_url, "https://kb.env.example:5601")
+            self.assertEqual(dl.kibana_api_key, "env-shared-key")
+
+    @patch("observability_migration.app.cli.target_registry.get")
+    def test_run_upload_warns_when_artifact_dir_has_guessed_target_bindings(self, mock_get):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "dashboards"
+            native_dir = root / "native"
+            native_dir.mkdir(parents=True)
+            (native_dir / "redis.native.json").write_text("{}", encoding="utf-8")
+            (root / "migration_report.json").write_text(
+                json.dumps(
+                    {
+                        "dashboards": [
+                            {
+                                "title": "Redis",
+                                "panels": [
+                                    {
+                                        "title": "Total Memory Usage",
+                                        "grafana_type": "timeseries",
+                                        "target_binding": {
+                                            "status": "guessed",
+                                            "fields": [
+                                                {
+                                                    "label": "instance",
+                                                    "field": "service.instance.id",
+                                                    "basis": "otel_default",
+                                                    "status": "guessed",
+                                                }
+                                            ],
+                                        },
+                                    }
+                                ],
+                                "control_bindings": [],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter = mock.Mock()
+            adapter.upload.return_value = {
+                "summary": {"uploaded_ok": 1, "total": 1, "artifact_format": "native"},
+                "records": [
+                    {
+                        "artifact": "redis.native.json",
+                        "success": True,
+                        "output": "",
+                        "status": "created",
+                    }
+                ],
+            }
+            mock_get.return_value = mock.Mock(return_value=adapter)
+
+            args = app_cli._build_parser().parse_args(
+                [
+                    "upload",
+                    "--artifact-dir",
+                    str(root),
+                    "--kibana-url",
+                    "https://kibana.example",
+                ]
+            )
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                app_cli._run_upload(args)
+
+        out = stdout.getvalue()
+        self.assertIn("unverified target label bindings", out)
+        self.assertIn("service.instance.id", out)
+        self.assertIn("--es-url", out)
+
+
 if __name__ == "__main__":
     unittest.main()
