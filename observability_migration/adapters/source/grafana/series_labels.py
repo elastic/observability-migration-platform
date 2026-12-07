@@ -48,6 +48,7 @@ _SELECTOR_RE = re.compile(rf"({_METRIC_RE})\s*\{{([^}}]*)\}}")
 _LABEL_FILTER_RE = re.compile(rf"({_METRIC_RE})\s*(=~|!=|!~|=)\s*\"([^\"]*)\"")
 _LABEL_VALUES_RE = re.compile(rf"label_values\(\s*({_METRIC_RE})\s*,\s*({_METRIC_RE})\s*\)")
 _BARE_METRIC_RE = re.compile(rf"\b({_METRIC_RE})\b(?!\s*\()")
+_LABEL_NAME_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _GROUP_MOD_RE = re.compile(r"\b(?:group_left|group_right|on|ignoring)\s*\([^)]*\)", re.IGNORECASE)
 _PROMQL_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`')
 
@@ -73,7 +74,16 @@ def _iter_panel_exprs(dashboard: dict) -> list[str]:
 
 
 def _add(out: dict[str, list[str]], metric: str, label: str) -> None:
-    if not metric or not label or label in _PROMQL_KEYWORDS:
+    # Only physical PromQL label names count: template tokens ($grouping /
+    # ${grouping}), the reserved __name__, and other non-identifiers are not
+    # series dimensions and must never become a grouping column downstream.
+    if (
+        not metric
+        or not label
+        or label == "__name__"
+        or label in _PROMQL_KEYWORDS
+        or not _LABEL_NAME_RE.fullmatch(label)
+    ):
         return
     bucket = out.setdefault(metric, [])
     if label not in bucket:

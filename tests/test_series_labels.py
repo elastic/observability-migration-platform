@@ -82,6 +82,19 @@ def test_grafana_interval_variable_not_mined_as_metric_name():
     assert out == {"node_cpu_seconds_total": ["instance"]}
 
 
+def test_template_grouping_variables_are_not_physical_labels():
+    # Grafana grouping variables ($grouping / ${grouping}) are not Prometheus
+    # label names; mining them would group a bare panel by a bogus column.
+    for grouping in ("$grouping", "${grouping}"):
+        dash = {"panels": [_panel(f"sum(rate(metric_total[5m])) by (exporter, {grouping})")]}
+        assert build_metric_series_labels(dash) == {"metric_total": ["exporter"]}
+
+
+def test_reserved_name_label_is_not_a_physical_series_label():
+    dash = {"panels": [_panel("sum(metric_total) by (__name__, exporter)")]}
+    assert build_metric_series_labels(dash) == {"metric_total": ["exporter"]}
+
+
 def test_by_clause_prefix_form_scoped_to_its_aggregation():
     # Prefix grouping form: sum by (le) (rate(metric)) — le attaches to the bucket
     # metric, while a sibling gauge in the same panel expression is unaffected.

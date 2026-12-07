@@ -239,6 +239,57 @@ class FailingPanelHintTests(unittest.TestCase):
         self.assertIn("`instance`, `labels.instance`", hint)
         self.assertIn("prometheus_native", hint)
 
+    def test_failing_panels_on_same_index_get_hints_from_their_own_query(self):
+        # Both panels fail on the same missing field and index, but only the
+        # first panel's metric has values under another spelling. Reusing the
+        # first panel's hint would misclassify the second panel's data gap.
+        target = _RemoteWriteTarget(existing=("instance", "labels.instance"))
+        real_post = target.post
+
+        def post(url, params=None, json=None, **kwargs):
+            query = json["query"]
+            if "service.instance.id" in query:
+                return _FakeResponse(
+                    {"error": {"reason": "line 1:1: Unknown column [service.instance.id]"}},
+                    status_code=400,
+                )
+            if "blocked_memory_used_bytes" in query:
+                label = _label_column(query)
+                return _FakeResponse(
+                    {
+                        "columns": [
+                            {"name": "time_bucket", "type": "date"},
+                            {"name": label, "type": "keyword"},
+                            {"name": "used", "type": "double"},
+                        ],
+                        "values": [[_TS, None, 1048576.0]],
+                    }
+                )
+            return real_post(url, params=params, json=json, **kwargs)
+
+        target.post = post
+        blocked_query = _MEMORY_QUERY.replace("redis_memory_used_bytes", "blocked_memory_used_bytes")
+        saved = {
+            "id": "d",
+            "attributes": {
+                "title": "D",
+                "panelsJSON": json.dumps(
+                    [_lens_panel(0, "Memory", _MEMORY_QUERY), _lens_panel(1, "Blocked Memory", blocked_query)]
+                ),
+            },
+        }
+        session = mock.Mock()
+        session.post.side_effect = target.post
+        with mock.patch.object(smoke.requests, "Session", return_value=session), \
+                mock.patch.object(smoke.requests, "post", side_effect=target.post), \
+                mock.patch.object(smoke.requests, "get", side_effect=target.get):
+            result = smoke.inspect_dashboard(saved, "http://es", timeout=30)
+
+        memory, blocked = result["failing_panels"]
+        self.assertIn("`instance`", memory["hints"][0])
+        self.assertNotIn("data gap", memory["hints"][0])
+        self.assertIn("data gap", blocked["hints"][0])
+
     def test_several_missing_fields_do_not_read_as_a_data_gap(self):
         query = _MEMORY_QUERY.replace("| KEEP", "| WHERE k8s.namespace.name IS NOT NULL | KEEP")
         result = self._inspect(self._target(), query)

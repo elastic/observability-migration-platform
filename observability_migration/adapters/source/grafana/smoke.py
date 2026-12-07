@@ -1845,10 +1845,24 @@ def inspect_dashboard(
             })
             hints = []
             for name in missing:
-                key = (name, _query_index(queries[0]))
+                # Probe the query that actually failed on this field: another
+                # panel (or sibling query) on the same index can have a
+                # different metric/filters/window, and its hint would
+                # misclassify this panel's gap. Cache only on that exact
+                # probed context so identical queries still share one probe.
+                source = next(
+                    (
+                        item
+                        for item in failing
+                        if name in {m.group(1) for m in _UNKNOWN_COLUMN_RE.finditer(item.get("error") or "")}
+                    ),
+                    failing[0],
+                )
+                hint_query = source.get("materialized_query") or queries[0]
+                key = (name, hint_query, panel_window)
                 if key not in hint_cache:
                     hint_cache[key] = binding_gap_hint(
-                        name, failing[0]["materialized_query"], es_url, timeout, kind="panel",
+                        name, hint_query, es_url, timeout, kind="panel",
                         es_api_key=es_api_key, verify=verify, dsl_filter=dashboard_filter,
                         identifier_params=identifier_params, control_values=control_values,
                         time_window=panel_window,
