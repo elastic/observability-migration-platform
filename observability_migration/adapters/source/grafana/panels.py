@@ -7004,6 +7004,9 @@ def _curated_override_scope_metric(query, resolver):
         try:
             prime(label_names, scope_metric)
         except Exception:
+            # Priming is opportunistic: it only warms the co-occurrence cache
+            # for scoped label resolution. A failure leaves resolution to
+            # fall back to unscoped lookups, so it must not fail migration.
             pass
     return scope_metric
 

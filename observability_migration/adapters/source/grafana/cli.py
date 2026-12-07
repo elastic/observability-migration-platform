@@ -144,8 +144,6 @@ from .verification import annotate_results_with_verification, save_verification_
 GRAFANA_URL = os.getenv("GRAFANA_URL", "http://localhost:3000")
 GRAFANA_USER = os.getenv("GRAFANA_USER", "admin")
 GRAFANA_PASS = os.getenv("GRAFANA_PASS", "admin")
-KIBANA_URL = os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or ""
-ES_URL = os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or ""
 
 
 def _default_es_url() -> str:
