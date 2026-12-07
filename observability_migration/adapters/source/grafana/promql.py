@@ -385,8 +385,23 @@ def _resolve_label_for(resolver, label, metric_field=None):
     if not resolver:
         return label
     if metric_field:
-        return resolver.resolve_label(label, metric_field=metric_field)
+        try:
+            return resolver.resolve_label(label, metric_field=metric_field)
+        except TypeError:
+            return resolver.resolve_label(label)
     return resolver.resolve_label(label)
+
+
+def _resolve_labels_for(resolver, labels, metric_field=None):
+    """Resolve multiple labels through the resolver, metric-aware when given."""
+    if not resolver:
+        return list(labels)
+    if metric_field:
+        try:
+            return resolver.resolve_labels(labels, metric_field=metric_field)
+        except TypeError:
+            return resolver.resolve_labels(labels)
+    return resolver.resolve_labels(labels)
 
 
 def _prime_frag_label_cooccurrence(frag, resolver, preferred_labels=None):
@@ -5277,9 +5292,9 @@ def _build_measure_spec(
         stats_expr = _apply_outer_agg(esql_outer, inner_windowed, frag)
     elif frag.family == "nested_agg":
         raw_inner_groups = list(frag.extra.get("inner_group", []) or [])
-        inner_groups = (
-            resolver.resolve_labels(raw_inner_groups) if resolver else list(raw_inner_groups)
-        )
+        nested_metric_field = _frag_metric_field_raw(frag, resolver)
+        _prime_frag_label_cooccurrence(frag, resolver, raw_inner_groups)
+        inner_groups = _resolve_labels_for(resolver, raw_inner_groups, nested_metric_field)
         if frag.outer_agg == "count" and frag.extra.get("inner_agg") == "count" and inner_groups:
             # A plain COUNT_DISTINCT(label) has no time-series-specific
             # semantics, so it is safe on either source. Prefer TS whenever
@@ -5322,8 +5337,8 @@ def _build_measure_spec(
                 # rather than emit wrong math.
                 return None
             if exclusive_raw:
-                count_field = (
-                    resolver.resolve_label(exclusive_raw[0]) if resolver else exclusive_raw[0]
+                count_field = _resolve_label_for(
+                    resolver, exclusive_raw[0], nested_metric_field
                 )
             else:
                 count_field = inner_groups[0]
@@ -6273,9 +6288,14 @@ def _try_rewrite_set_or_same_metric(
     # cannot map to a known field are skipped.
     distinguishing_labels = _set_or_distinguishing_labels(operand_frags)
     if distinguishing_labels:
+        union_metric_field = (
+            _frag_metric_field_raw(operand_frags[0], resolver)
+            if operand_frags
+            else None
+        )
         resolved = []
         for label in distinguishing_labels:
-            field = resolver.resolve_label(label) if resolver else label
+            field = _resolve_label_for(resolver, label, union_metric_field)
             if field and field not in base.group_fields and field not in resolved:
                 resolved.append(field)
         if resolved:

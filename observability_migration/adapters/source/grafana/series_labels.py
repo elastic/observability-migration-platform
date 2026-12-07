@@ -49,6 +49,7 @@ _LABEL_FILTER_RE = re.compile(rf"({_METRIC_RE})\s*(=~|!=|!~|=)\s*\"([^\"]*)\"")
 _LABEL_VALUES_RE = re.compile(rf"label_values\(\s*({_METRIC_RE})\s*,\s*({_METRIC_RE})\s*\)")
 _BARE_METRIC_RE = re.compile(rf"\b({_METRIC_RE})\b(?!\s*\()")
 _GROUP_MOD_RE = re.compile(r"\b(?:group_left|group_right|on|ignoring)\s*\([^)]*\)", re.IGNORECASE)
+_PROMQL_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`')
 
 
 def _split_labels(group_body: str) -> list[str]:
@@ -95,19 +96,30 @@ def _metrics_in_expr(expr: str) -> set[str]:
 
     Prefers explicit selectors (``metric{...}``); also accepts bare identifiers that are not
     PromQL keywords / function names and are not immediately followed by ``(`` (a function call).
-    Identifiers that appear only as label names inside ``{...}`` or ``by(...)`` are excluded.
+    Identifiers that appear only inside string literals, ``{...}``, ``by(...)``, ``without(...)``,
+    or vector-matching label lists (``on(...)`` / ``ignoring(...)`` / ``group_left(...)`` /
+    ``group_right(...)``) are excluded.
     """
-    metrics: set[str] = {m.group(1) for m in _SELECTOR_RE.finditer(expr)}
+    unquoted = _PROMQL_STRING_RE.sub(" ", str(expr or ""))
+    metrics: set[str] = {
+        m.group(1)
+        for m in _SELECTOR_RE.finditer(unquoted)
+        if m.group(1).lower() not in _PROMQL_KEYWORDS
+    }
 
-    # Strip selector bodies and by/without bodies so their label names aren't scanned as metrics.
-    scrubbed = _SELECTOR_RE.sub(lambda m: f"{m.group(1)} ", expr)
+    # Strip selector bodies, grouping clauses, and vector-matching label lists so their
+    # label names aren't scanned as metrics.
+    scrubbed = _SELECTOR_RE.sub(lambda m: f"{m.group(1)} ", unquoted)
+    scrubbed = re.sub(r"\{[^}]*\}", " ", scrubbed)
     scrubbed = _BY_RE.sub(" ", scrubbed)
     scrubbed = _WITHOUT_RE.sub(" ", scrubbed)
+    scrubbed = _GROUP_MOD_RE.sub(" ", scrubbed)
+    scrubbed = re.sub(r"\[[^\]]*\]", " ", scrubbed)
     # Grafana injects variables such as $__rate_interval inside range selectors.
     # They are duration/control tokens, not Prometheus metric names.
     scrubbed = re.sub(r"\$[A-Za-z_:][A-Za-z0-9_:]*", " ", scrubbed)
     for token in _BARE_METRIC_RE.findall(scrubbed):
-        if token in _PROMQL_KEYWORDS:
+        if token.lower() in _PROMQL_KEYWORDS:
             continue
         if token.replace(".", "").isdigit():
             continue

@@ -350,7 +350,9 @@ Each emitted label field is classified (worst wins per panel/control):
 
 `migration_report.json` records this per panel (`panels[].target_binding`:
 `status` plus `fields[]` of `label`, `field`, `basis`, `status`) and per control
-(`dashboards[].control_bindings[]`, same shape plus `variable`). `guessed` or
+(`dashboards[].control_bindings[]`, same shape plus `variable`). `--preflight`
+also records `summary.target_binding` in `preflight_report.json` and surfaces
+`guessed` or `missing` label bindings as pre-cutover action items. `guessed` or
 `missing` means: re-run with `--es-url` (and `--esql-index`) so labels resolve
 against the target, or pass the `--field-profile` that matches your ingest.
 
@@ -358,7 +360,10 @@ against the target, or pass the `--field-profile` that matches your ingest.
 `grafana-validate-uploaded`) checks the same thing against real data:
 
 - a panel whose result has a label/breakdown column that is null in every row
-  while its values are not is reported as `null_series` (`null_series_panels`);
+  while its values are not — including folded multi-metric or multi-label
+  composite breakdowns (`_series = CONCAT(COALESCE(TO_STRING(field), ""), " - ", _series)`,
+  `series_group = CONCAT(...)`) whose underlying label prefix/suffix is blank in
+  every row (#506) — is reported as `null_series` (`null_series_panels`);
 - every ES|QL control's options query is run, and a control with no options
   other than the `.*` wildcard is reported in `empty_controls`, with the panels
   that bind its `?variable` and the native `PROMQL` ones among them;

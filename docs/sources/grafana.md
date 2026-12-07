@@ -919,15 +919,23 @@ falls back to these built-in candidate mappings:
 | `hostname` | `host.name`, `nodename` |
 
 When live `_field_caps` are available, the resolver checks which candidate
-actually exists in the target cluster and picks the first match.
+actually exists in the target cluster and — when a panel or control scopes to a
+metric — probes recent (`now-24h`, retrying unfiltered when empty) document
+co-occurrence so unrelated streams sharing `metrics-*` do not hijack label
+mappings. When `--field-profile` is omitted or `auto`, exact Prometheus label
+namespaces (`labels.<l>`, `prometheus.labels.<l>`) outrank collector/host OTel
+resource attributes (`service.instance.id`, `host.name`) if both co-occur on the
+metric's documents.
 
 Offline, these candidates are guesses. On a Prometheus remote-write target
 (ES `/_prometheus` → `metrics-generic.prometheus-default`, which stores
 `instance` / `labels.instance`) an offline default run binds `instance` to
 `service.instance.id`: breakdowns render one `(null)` series and the Instance
-control has no options. The migration summary's `Target binding` line reports
+control has no options. The migration summary's `Target binding` line and
+`--preflight` action items report
 such fields as `guessed` (offline, `--field-profile` omitted) or `missing`
-(live caps lack them), and post-upload smoke flags the resulting null series and
+(live caps lack them), and post-upload smoke flags the resulting null or
+blank-prefixed composite series and
 option-less controls with a proven fix. See
 [Target binding](../command-contract.md#target-binding).
 
@@ -946,8 +954,10 @@ overrides are also canonical (`Deployment: deployment`) unless the value is
 a concrete non-canonical field (escape hatch).
 
 Bundled curated packs follow the same contract. Hand-written `esql_query`
-strings use `` `{{label:pod}}` `` / `{{metric:name:gauge}}` placeholders so
-grouping columns and metrics resolve per profile. `{{metric:name:histogram}}`
+strings use `` `{{label:pod}}` `` / `{{control:instance}}` / `{{metric:name:gauge}}`
+placeholders so grouping columns, controls, and metrics resolve per profile and
+co-occur with the override's own `{{metric:...}}` field when `--es-url` is
+configured. `{{metric:name:histogram}}`
 is a `PERCENTILE()` operand: it resolves to `TO_TDIGEST(field)` when the target
 field is a classic `histogram` and to the bare field otherwise, the same rule
 the generic `histogram_quantile` translation uses. `metric_map` targets are

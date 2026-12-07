@@ -703,6 +703,133 @@ class DatasourceAuditVariableTests(unittest.TestCase):
         self.assertNotIn("variable_ref", audit["datasource_types"])
         self.assertEqual(audit["unresolved_datasource_panels"], 0)
 
+    def test_preflight_report_surfaces_guessed_and_missing_target_bindings(self):
+        guessed_panel = SimpleNamespace(
+            readiness="",
+            grafana_type="timeseries",
+            status="migrated",
+            target_binding={
+                "status": "guessed",
+                "fields": [
+                    {
+                        "label": "instance",
+                        "field": "service.instance.id",
+                        "basis": "otel_default",
+                        "status": "guessed",
+                    }
+                ],
+            },
+            verification_packet={
+                "semantic_gate": "Green",
+                "source_execution": {"status": "not_configured"},
+            },
+        )
+        verified_panel = SimpleNamespace(
+            readiness="",
+            grafana_type="timeseries",
+            status="migrated",
+            target_binding={
+                "status": "verified",
+                "fields": [
+                    {
+                        "label": "instance",
+                        "field": "labels.instance",
+                        "basis": "cooccurrence",
+                        "status": "verified",
+                    }
+                ],
+            },
+            verification_packet={
+                "semantic_gate": "Green",
+                "source_execution": {"status": "not_configured"},
+            },
+        )
+        result = SimpleNamespace(
+            dashboard_title="Redis",
+            total_panels=2,
+            panel_results=[guessed_panel, verified_panel],
+            control_bindings=[
+                {
+                    "variable": "instance",
+                    "status": "missing",
+                    "fields": [
+                        {
+                            "label": "instance",
+                            "field": "service.instance.id",
+                            "basis": "otel_default",
+                            "status": "missing",
+                        }
+                    ],
+                }
+            ],
+        )
+
+        report = preflight.build_preflight_report(
+            [result],
+            validation_summary={},
+            validation_records=[],
+            verification_payload={},
+            schema_contract={
+                "required_indexes": {},
+                "required_fields": {},
+                "counter_expectations": {},
+                "totals": {},
+            },
+            source_urls_configured=True,
+            target_url_configured=True,
+        )
+
+        tb = report["summary"]["target_binding"]
+        self.assertEqual(tb["panels"]["guessed"], 1)
+        self.assertEqual(tb["panels"]["verified"], 1)
+        self.assertEqual(tb["controls"]["missing"], 1)
+        self.assertTrue(
+            any(
+                "instance → service.instance.id" in action and "--field-profile" in action
+                for action in report["actions"]
+            ),
+            report["actions"],
+        )
+        self.assertIn("instance → service.instance.id", report["customer_action_summary"])
+
+        clean_result = SimpleNamespace(
+            dashboard_title="Redis",
+            total_panels=1,
+            panel_results=[verified_panel],
+            control_bindings=[
+                {
+                    "variable": "instance",
+                    "status": "verified",
+                    "fields": [
+                        {
+                            "label": "instance",
+                            "field": "labels.instance",
+                            "basis": "cooccurrence",
+                            "status": "verified",
+                        }
+                    ],
+                }
+            ],
+        )
+        clean_report = preflight.build_preflight_report(
+            [clean_result],
+            validation_summary={},
+            validation_records=[],
+            verification_payload={},
+            schema_contract={
+                "required_indexes": {},
+                "required_fields": {},
+                "counter_expectations": {},
+                "totals": {},
+            },
+            source_urls_configured=True,
+            target_url_configured=True,
+        )
+        self.assertFalse(
+            any("unverified label" in action.lower() for action in clean_report["actions"]),
+            clean_report["actions"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

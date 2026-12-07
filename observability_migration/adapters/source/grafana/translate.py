@@ -65,6 +65,7 @@ from .promql import (
     _frag_group_labels,
     _frag_has_incompatible_group_fields,
     _frag_has_incompatible_target_fields,
+    _frag_metric_field_raw,
     _frag_source_labels,
     _fragment_metric_names,
     _gauge_can_use_ts,
@@ -83,8 +84,11 @@ from .promql import (
     _parse_fragment,
     _parse_logql_search,
     _plan_metric_map_rate_transform,
+    _prime_frag_label_cooccurrence,
     _range_call,
     _resolve_frag_metric_field,
+    _resolve_label_for,
+    _resolve_labels_for,
     _resolve_metric_field,
     _same_metric_range_fallback_warning,
     _summary_mode_from_metadata,
@@ -256,6 +260,19 @@ def _format_vector_matching_clause(matching: dict) -> str:
     return clause
 
 
+def _frag_tree_metric_field_raw(frag, resolver, depth=0):
+    """Unescaped physical metric field from *frag* or its primary child."""
+    if not isinstance(frag, PromQLFragment) or depth > 6 or resolver is None:
+        return None
+    if getattr(frag, "metric", None):
+        return _frag_metric_field_raw(frag, resolver)
+    for key in ("left_frag", "inner_frag", "lr_inner_frag", "right_frag"):
+        found = _frag_tree_metric_field_raw(frag.extra.get(key), resolver, depth + 1)
+        if found:
+            return found
+    return None
+
+
 def _operand_by_labels(frag, resolver):
     """Resolved ``by(...)`` dimensions the source operands key their series on.
 
@@ -265,18 +282,19 @@ def _operand_by_labels(frag, resolver):
     own ``on(...)`` key and ``group_left(...)`` enrichment labels are handled
     separately by :func:`_join_is_faithful`.
     """
-    raw: list[str] = []
+    resolved: list[str] = []
 
     def walk(node, depth):
         if not isinstance(node, PromQLFragment) or depth > 6:
             return
-        raw.extend(node.group_labels or [])
+        if node.group_labels:
+            scope_metric = _frag_tree_metric_field_raw(node, resolver)
+            resolved.extend(_resolve_labels_for(resolver, node.group_labels, scope_metric))
         for key in ("left_frag", "right_frag", "inner_frag"):
             walk(node.extra.get(key), depth + 1)
 
     for key in ("left_frag", "right_frag"):
         walk(frag.extra.get(key), 0)
-    resolved = resolver.resolve_labels(raw) if resolver else list(raw)
     seen: dict[str, None] = {}
     for label in resolved:
         if label:
@@ -346,13 +364,12 @@ def _join_is_faithful(frag, resolver, output_group_fields):
     for label in _operand_by_labels(frag, resolver):
         if label not in out:
             return False
-    resolved_on = resolver.resolve_labels(raw_on) if resolver else list(raw_on)
+    scope_metric = _frag_tree_metric_field_raw(frag, resolver)
+    resolved_on = _resolve_labels_for(resolver, raw_on, scope_metric)
     if all(label in out for label in resolved_on):
         return True
     raw_enrich = frag.extra.get("enrichment_labels") or []
-    resolved_enrich = (
-        resolver.resolve_labels(raw_enrich) if resolver else list(raw_enrich)
-    )
+    resolved_enrich = _resolve_labels_for(resolver, raw_enrich, scope_metric)
     return bool(resolved_enrich) and all(label in out for label in resolved_enrich)
 
 
@@ -1802,7 +1819,10 @@ def join_family_rule(context):
     if not left_frag or not right_frag:
         return None
 
-    join_labels = resolver.resolve_labels(frag.extra.get("join_labels", [])) if resolver else list(frag.extra.get("join_labels", []))
+    join_scope_metric = _frag_tree_metric_field_raw(left_frag, resolver)
+    join_labels = _resolve_labels_for(
+        resolver, frag.extra.get("join_labels", []), join_scope_metric
+    )
 
     if frag.binary_op == "/" and left_frag.range_func and right_frag.range_func:
         left_info = _try_agg_range_info(left_frag)
@@ -1986,10 +2006,10 @@ def join_family_rule(context):
             return None
 
         metric_alias = re.sub(r"[^a-zA-Z0-9_]", "_", metric_name)
-        preferred_group_labels = (
-            resolver.resolve_labels(context.metadata.get("preferred_group_labels", []))
-            if resolver
-            else list(context.metadata.get("preferred_group_labels", []))
+        preferred_group_labels = _resolve_labels_for(
+            resolver,
+            context.metadata.get("preferred_group_labels", []),
+            join_scope_metric,
         )
         base_group_fields = list(preferred_group_labels or join_labels)
         # ``A * on(k) group_left(l) B`` enriches A with label ``l`` from the
@@ -2003,8 +2023,8 @@ def join_family_rule(context):
             if matching.get("cardinality") == "ManyToOne"
             else []
         )
-        enrichment_labels = (
-            resolver.resolve_labels(enrichment_raw) if resolver else list(enrichment_raw)
+        enrichment_labels = _resolve_labels_for(
+            resolver, enrichment_raw, join_scope_metric
         )
         candidate_group_fields = list(base_group_fields)
         for label in enrichment_labels:
@@ -2645,7 +2665,12 @@ def label_replace_family_rule(context):
     replacement = frag.extra.get("lr_replacement", "")
     src = frag.extra.get("lr_src", "")
     regex = frag.extra.get("lr_regex", "")
-    resolved_src = context.resolver.resolve_label(src) if (src and context.resolver) else src
+    lr_metric_field = _frag_tree_metric_field_raw(inner_frag, context.resolver)
+    resolved_src = (
+        _resolve_label_for(context.resolver, src, lr_metric_field)
+        if (src and context.resolver)
+        else src
+    )
 
     # Translate the inner metric expression via a sub-context
     sub_metadata = dict(context.metadata)
@@ -2937,7 +2962,9 @@ def nested_agg_family_rule(context):
     # ``_build_measure_spec``'s nested_agg branch, which has always resolved the
     # inner grouping from ``inner_group`` alone.
     raw_inner_group = list(frag.extra.get("inner_group", []) or [])
-    inner_group = resolver.resolve_labels(raw_inner_group) if resolver else list(raw_inner_group)
+    nested_metric_field = _frag_metric_field_raw(frag, resolver)
+    _prime_frag_label_cooccurrence(frag, resolver, raw_inner_group)
+    inner_group = _resolve_labels_for(resolver, raw_inner_group, nested_metric_field)
     result_alias = re.sub(r"[^a-zA-Z0-9_]", "_", f"{frag.metric}_{frag.outer_agg}")
     esql_outer = OUTER_AGG_MAP.get(frag.outer_agg, "COUNT")
     inner_agg_name = frag.extra.get("inner_agg", "count")
@@ -2979,8 +3006,8 @@ def nested_agg_family_rule(context):
             context.translation_complete = True
             return "nested count(count()) over multiple exclusive inner labels"
         if exclusive_raw:
-            count_field = (
-                resolver.resolve_label(exclusive_raw[0]) if resolver else exclusive_raw[0]
+            count_field = _resolve_label_for(
+                resolver, exclusive_raw[0], nested_metric_field
             )
         elif len(inner_group) == 1:
             count_field = inner_group[0]
@@ -4201,7 +4228,7 @@ def scalar_outer_agg_rule(context):
     return None
 
 
-def _resolve_labels_preserving_controls(resolver, labels):
+def _resolve_labels_preserving_controls(resolver, labels, metric_field=None):
     """Resolve concrete labels while passing ES|QL control tokens through.
 
     A late-bound grouping control (``??var``) is not a physical field, so it
@@ -4210,7 +4237,7 @@ def _resolve_labels_preserving_controls(resolver, labels):
     """
     controls = [label for label in labels if _is_esql_control_token(label)]
     resolvable = [label for label in labels if not _is_esql_control_token(label)]
-    return resolver.resolve_labels(resolvable) + controls
+    return _resolve_labels_for(resolver, resolvable, metric_field) + controls
 
 
 @QUERY_TRANSLATORS.register("resolve_labels", priority=45)
@@ -4219,12 +4246,30 @@ def resolve_labels_rule(context):
         return None
     if not context.resolver:
         return None
+    scope_metric = None
+    if context.metric_name:
+        resolve_metric = getattr(context.resolver, "resolve_metric_field", None)
+        if callable(resolve_metric):
+            try:
+                scope_metric = (resolve_metric(context.metric_name) or "").strip("`") or None
+            except Exception:
+                scope_metric = context.metric_name
+        else:
+            scope_metric = context.metric_name
     original = list(context.group_labels)
-    context.group_labels = _resolve_labels_preserving_controls(context.resolver, context.group_labels)
+    context.group_labels = _resolve_labels_preserving_controls(
+        context.resolver, context.group_labels, metric_field=scope_metric
+    )
     if context.output_group_fields:
-        context.output_group_fields = _resolve_labels_preserving_controls(
-            context.resolver, context.output_group_fields
-        )
+        resolved_out = []
+        for field in context.output_group_fields:
+            if field == "time_bucket" or _is_esql_control_token(field):
+                resolved_out.append(field)
+            else:
+                resolved_out.extend(
+                    _resolve_labels_for(context.resolver, [field], scope_metric)
+                )
+        context.output_group_fields = resolved_out
     if original != context.group_labels:
         return f"resolved labels {original} -> {context.group_labels}"
     return None

@@ -838,6 +838,16 @@ class SchemaResolver:
         # Otherwise, fall back to OTEL/Prometheus normalization candidates.
         if label in self._discovered_mappings:
             return self._discovered_mappings[label], "discovered"
+        # Under `--field-profile auto` on a mixed cluster (where `_field_caps`
+        # could not prove a single pure Prometheus layout and fell back to
+        # `otel`), still honor a live-verified `labels.<x>` /
+        # `prometheus.labels.<x>` field over emitting an unverified OTel guess.
+        # Default/explicit `otel` keeps plan→verify (`schema.py:412`) so metrics
+        # and labels never split across layouts without co-occurrence evidence.
+        if self.has_field_capabilities() and self._field_profile == "auto":
+            for ns_field in (f"labels.{label}", f"prometheus.labels.{label}"):
+                if self.is_searchable_field(ns_field) or self.is_aggregatable_field(ns_field):
+                    return ns_field, "live_caps"
         # Reaching here, the source label is absent from the target's live
         # capabilities (or discovery never ran) and no known profile applies, so
         # whatever field we emit below is an unverified guess that may not match
@@ -892,6 +902,14 @@ class SchemaResolver:
             candidates.append(f"prometheus.labels.{label}")
         elif profile == "prometheus_native":
             candidates.append(f"labels.{label}")
+        elif not self._field_profile_explicit or self._field_profile == "auto":
+            # When the operator did not explicitly assert `--field-profile otel`,
+            # exact Prometheus label namespaces beat collector/host OTel resource
+            # attributes (`service.instance.id`, `host.name`) if both co-occur on
+            # the metric's documents (e.g. OTel Collector / Agent scrape into a
+            # mixed `metrics-*` cluster).
+            candidates.append(f"labels.{label}")
+            candidates.append(f"prometheus.labels.{label}")
         candidates.extend(self._candidate_fields(label))
         candidates.append(f"labels.{label}")
         candidates.append(f"prometheus.labels.{label}")
@@ -1047,34 +1065,53 @@ class SchemaResolver:
         query = (
             f"FROM {self._index_pattern} "
             f"| WHERE `{metric_field}` IS NOT NULL "
-            f"| STATS {stats} | LIMIT 1"
+            f"| STATS {stats}, _m = COUNT(*) | LIMIT 1"
         )
-        try:
+        headers = {**self._es_headers(), "Content-Type": "application/json"}
+        recent_filter = {"range": {"@timestamp": {"gte": "now-24h"}}}
+
+        def _post_probe(payload):
             resp = requests.post(
                 f"{self._es_url}/_query",
                 params={"format": "json"},
-                json={"query": query},
-                headers={**self._es_headers(), "Content-Type": "application/json"},
+                json=payload,
+                headers=headers,
                 timeout=10,
                 verify=self._verify,
             )
             if resp.status_code != 200:
-                return None
+                return None, None
             body = resp.json()
             values = body.get("values") or []
             if not values or not values[0]:
-                return {candidate: False for candidate in candidates}
+                return {candidate: False for candidate in candidates}, None
             row = values[0]
             by_alias = {}
             for idx, column in enumerate(body.get("columns") or []):
                 if idx < len(row):
                     by_alias[column.get("name")] = row[idx]
-            result = {}
+            parsed = {}
             for idx, (alias, candidate) in enumerate(aliases.items()):
                 # Prefer the column-name mapping; fall back to positional order
                 # when the response omits `columns`.
                 count = by_alias.get(alias) if by_alias else (row[idx] if idx < len(row) else None)
-                result[candidate] = (count or 0) > 0
+                parsed[candidate] = (count or 0) > 0
+            metric_rows = (by_alias.get("_m") or 0) if "_m" in by_alias else None
+            return parsed, metric_rows
+
+        try:
+            # Bound the initial probe to recent documents (`now-24h`) so stale
+            # backing indices in wildcard patterns like `metrics-*` with historic
+            # mapping conflicts do not fail the query with HTTP 400. If the
+            # recent window contains 0 rows for `metric_field`, retry once
+            # unfiltered so older/static datasets still resolve co-occurrence.
+            result, metric_rows = _post_probe({"query": query, "filter": recent_filter})
+            if result is None:
+                return None
+            if metric_rows == 0 and not any(result.values()):
+                unfiltered_result, _ = _post_probe({"query": query})
+                if unfiltered_result is not None:
+                    return unfiltered_result
             return result
         except Exception:
             return None

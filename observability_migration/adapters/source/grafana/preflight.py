@@ -13,6 +13,7 @@ from typing import Any
 
 import requests
 
+from observability_migration.core import target_binding
 from observability_migration.core.verification.field_capabilities import (
     OBJECT_CONTAINER_TYPES,
 )
@@ -1126,6 +1127,51 @@ def build_preflight_report(
             f"{control_warning_count} {warning_noun} require review before cutover"
         )
 
+    panel_bindings = [
+        getattr(pr, "target_binding", None) or {}
+        for r in results
+        for pr in r.panel_results
+        if getattr(pr, "status", "") != "skipped"
+        and getattr(pr, "grafana_type", "") != "row"
+        and getattr(pr, "target_binding", None)
+    ]
+    control_bindings = [
+        binding
+        for r in results
+        for binding in (getattr(r, "control_bindings", None) or [])
+    ]
+    panel_binding_counts = target_binding.count_statuses(panel_bindings)
+    control_binding_counts = target_binding.count_statuses(control_bindings)
+    unverified_panel_bindings = (
+        panel_binding_counts["guessed"] + panel_binding_counts["missing"]
+    )
+    unverified_control_bindings = (
+        control_binding_counts["guessed"] + control_binding_counts["missing"]
+    )
+    unverified_examples = target_binding.unverified_examples(
+        [*panel_bindings, *control_bindings]
+    )
+    if unverified_panel_bindings or unverified_control_bindings:
+        parts = []
+        if unverified_panel_bindings:
+            parts.append(
+                f"{unverified_panel_bindings} panel"
+                + ("" if unverified_panel_bindings == 1 else "s")
+            )
+        if unverified_control_bindings:
+            parts.append(
+                f"{unverified_control_bindings} control"
+                + ("" if unverified_control_bindings == 1 else "s")
+            )
+        example_detail = (
+            f" (e.g. {'; '.join(unverified_examples)})" if unverified_examples else ""
+        )
+        actions.append(
+            f"Unverified label bindings on {' and '.join(parts)}{example_detail}: "
+            "re-run with --es-url (and --esql-index) or pass an explicit "
+            "--field-profile matching your ingest before cutover"
+        )
+
     recording_rule_fields = [
         name
         for name, info in schema_contract.get("required_fields", {}).items()
@@ -1194,6 +1240,11 @@ def build_preflight_report(
             "schema_contract_totals": totals,
             "target_contract_totals": target_contract_summary.get("totals", {}),
             "control_warnings": control_warning_count,
+            "target_binding": {
+                "panels": panel_binding_counts,
+                "controls": control_binding_counts,
+                "unverified_examples": unverified_examples,
+            },
         },
         "source_metric_inventory": {
             "status": source_inventory.get("status", "not_configured"),
