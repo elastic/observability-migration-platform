@@ -17,9 +17,9 @@ lifecycle, repo-oriented validation CLIs, and the test suite — live in
 
 | Variable | Required for | Notes |
 |---|---|---|
-| `ELASTICSEARCH_ENDPOINT` or `ES_URL` | live validate, upload smoke, `seed-sample-data` / `compare` / `verify` | Elasticsearch URL |
+| `ELASTICSEARCH_ENDPOINT` or `ES_URL` | live schema resolution (`migrate`), live validate, upload smoke, `seed-sample-data` / `compare` / `verify` | Elasticsearch URL |
 | `KIBANA_ENDPOINT` or `KIBANA_URL` | upload, cluster commands, smoke | Kibana URL |
-| `KEY` or `ES_API_KEY` | authenticated ES/Kibana operations | API key |
+| `KEY` or `ES_API_KEY` / `KIBANA_API_KEY` | authenticated ES/Kibana operations | API key |
 | `DD_API_KEY` / `DD_APP_KEY` | Datadog API extraction / verification | can also load via `--env-file` |
 
 Preferred variable names in this repo are `ELASTICSEARCH_ENDPOINT`,
@@ -350,7 +350,9 @@ Each emitted label field is classified (worst wins per panel/control):
 
 `migration_report.json` records this per panel (`panels[].target_binding`:
 `status` plus `fields[]` of `label`, `field`, `basis`, `status`) and per control
-(`dashboards[].control_bindings[]`, same shape plus `variable`). `guessed` or
+(`dashboards[].control_bindings[]`, same shape plus `variable`). `--preflight`
+also records `summary.target_binding` in `preflight_report.json` and surfaces
+`guessed` or `missing` label bindings as pre-cutover action items. `guessed` or
 `missing` means: re-run with `--es-url` (and `--esql-index`) so labels resolve
 against the target, or pass the `--field-profile` that matches your ingest.
 
@@ -358,7 +360,10 @@ against the target, or pass the `--field-profile` that matches your ingest.
 `grafana-validate-uploaded`) checks the same thing against real data:
 
 - a panel whose result has a label/breakdown column that is null in every row
-  while its values are not is reported as `null_series` (`null_series_panels`);
+  while its values are not — including folded multi-metric or multi-label
+  composite breakdowns (`_series = CONCAT(COALESCE(TO_STRING(field), ""), " - ", _series)`,
+  `series_group = CONCAT(...)`) whose underlying label prefix/suffix is blank in
+  every row (#506) — is reported as `null_series` (`null_series_panels`);
 - every ES|QL control's options query is run, and a control with no options
   other than the `.*` wildcard is reported in `empty_controls`, with the panels
   that bind its `?variable` and the native `PROMQL` ones among them;
@@ -1392,7 +1397,12 @@ on disk is not modified:
   1 ms, so one rare spike in the sample cannot keep an axis of "0 ms" ticks; a
   gauge or metric tile switches only under 1 ms.
 
-Without `--es-url` the reviewed payload is sent byte-for-byte.
+Without `--es-url` the reviewed payload is sent byte-for-byte. If the adjacent
+`migration_report.json` records unverified (`guessed` or `missing`)
+`target_binding` entries from an offline `migrate` run, `obs-migrate upload`
+prints a `WARNING:` naming the unverified label/metric bindings and reminding
+you to re-run `obs-migrate migrate` with `--es-url` (or an explicit
+`--field-profile`) before uploading to a live cluster.
 
 Accepted input shapes:
 

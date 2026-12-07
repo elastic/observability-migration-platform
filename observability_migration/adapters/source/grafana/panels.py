@@ -2407,6 +2407,42 @@ def _native_promql_label_rewrite_applies(resolver):
     return not any(profile in named_prometheus_plans for profile in profiles)
 
 
+def _native_promql_bare_label_indexed(label, resolver):
+    """True unless live caps authoritatively prove bare *label* is absent.
+
+    Elasticsearch's ``metrics-prometheus@mappings`` maps ``labels`` with
+    ``"type": "passthrough"``, which exposes both bare ``<label>`` and
+    ``labels.<label>`` in ``_field_caps``. Non-passthrough streams
+    (e.g. ``metrics-*-*`` / ``prometheus.labels.*``) only expose the
+    namespaced field, so native ``PROMQL`` must rewrite ``<label>`` to
+    `` `labels.<label>` `` / `` `prometheus.labels.<label>` `` (plus
+    ``RENAME`` on ``by(…)``) when ``field_exists(label) is False``.
+    """
+    field_exists_fn = getattr(resolver, "field_exists", None)
+    if not callable(field_exists_fn):
+        return True
+    return field_exists_fn(label) is not False
+
+
+def _native_promql_effective_label_key(label, resolved, resolver=None):
+    """Return the label key native PROMQL will actually emit for *resolved*.
+
+    When ``labels`` uses ``"type": "passthrough"`` (bare *label* exists in
+    ``_field_caps``), ``_resolve_native_promql_label_fields`` leaves
+    ``labels.<label>`` / ``prometheus.labels.<label>`` bare as *label*, so two
+    metrics resolving to ``instance`` and ``labels.instance`` share one native
+    key and do not conflict. When bare *label* is provably absent from live
+    caps, the namespaced field is emitted backticked instead.
+    """
+    if resolved == label:
+        return label
+    if resolved in (f"labels.{label}", f"prometheus.labels.{label}"):
+        if _native_promql_bare_label_indexed(label, resolver):
+            return label
+        return resolved
+    return resolved
+
+
 def _conflicting_native_promql_labels(expr, resolver):
     """Return labels whose metric-scoped target fields disagree.
 
@@ -2424,8 +2460,13 @@ def _conflicting_native_promql_labels(expr, resolver):
         resolved_fields = _native_promql_label_resolutions(
             label, resolver, metric_fields
         )
-        if len(resolved_fields) > 1:
-            conflicts.append((label, tuple(resolved_fields)))
+        effective_keys = []
+        for resolved_field in resolved_fields:
+            key = _native_promql_effective_label_key(label, resolved_field, resolver)
+            if key and key not in effective_keys:
+                effective_keys.append(key)
+        if len(effective_keys) > 1:
+            conflicts.append((label, tuple(effective_keys)))
     return conflicts
 
 
@@ -2483,7 +2524,14 @@ def _resolve_native_promql_label_fields(expr, resolver, metric_field=None):
             resolved = resolve_fn(label, metric_field=metric_field)
         except Exception:
             return label
+        # Keep `labels.<label>` / `prometheus.labels.<label>` bare only when
+        # the bare label is indexed (e.g. `labels: {type: passthrough}` in
+        # `metrics-prometheus@mappings`) or caps are inconclusive. When live
+        # caps prove bare `<label>` is absent, Elasticsearch's PROMQL command
+        # requires the backticked namespaced field (+ `RENAME` on `by(...)`).
         if not resolved or resolved == label:
+            return label
+        if resolved in (f"labels.{label}", f"prometheus.labels.{label}") and _native_promql_bare_label_indexed(label, resolver):
             return label
         if in_grouping:
             rename_map[resolved] = label
@@ -2696,6 +2744,11 @@ def _unresolvable_native_promql_labels(expr, resolver):
             continue
         resolved = resolved_fields[0]
         if resolved == label:
+            continue
+        if (
+            resolved in (f"labels.{label}", f"prometheus.labels.{label}")
+            and _native_promql_bare_label_indexed(label, resolver)
+        ):
             continue
         if field_exists_fn(resolved) is False:
             absent.append((label, resolved))
@@ -6900,9 +6953,76 @@ def _dimension_field(field_name):
     return dimension
 
 
+def _curated_override_scope_metric(query, resolver):
+    """Pick the physical metric field that scopes ``{{label:}}`` / ``{{control:}}``
+    tokens inside a curated ``esql_query``, and batch-prime co-occurrence."""
+    if resolver is None or not query:
+        return None
+    resolve_metric = getattr(resolver, "resolve_metric_field", None)
+    if not callable(resolve_metric):
+        return None
+    field_exists = getattr(resolver, "field_exists", None)
+    resolved_metrics: list[str] = []
+    label_names: list[str] = []
+    rule_pack = getattr(resolver, "_rule_pack", None)
+    control_overrides = getattr(rule_pack, "control_field_overrides", None) or {}
+
+    for match in _CURATED_QUERY_TOKEN_RE.finditer(query):
+        kind = match.group("kind")
+        name = match.group("name")
+        prefer = match.group("prefer") or None
+        if kind == "metric":
+            metric_prefer = None if prefer == "histogram" else prefer
+            try:
+                resolved = resolve_metric(name, prefer=metric_prefer) or name
+            except Exception:
+                resolved = name
+            if resolved and resolved not in resolved_metrics:
+                resolved_metrics.append(resolved)
+        elif kind == "label":
+            if name and name not in label_names:
+                label_names.append(name)
+        elif kind == "control":
+            target = control_overrides.get(name, name)
+            if target and target not in label_names:
+                label_names.append(target)
+
+    if not resolved_metrics:
+        return None
+    scope_metric = resolved_metrics[0]
+    if callable(field_exists):
+        for candidate in resolved_metrics:
+            try:
+                if field_exists(candidate) is True:
+                    scope_metric = candidate
+                    break
+            except Exception:
+                continue
+
+    prime = getattr(resolver, "prime_label_cooccurrence", None)
+    if callable(prime) and label_names:
+        try:
+            prime(label_names, scope_metric)
+        except Exception:
+            # Priming is opportunistic: it only warms the co-occurrence cache
+            # for scoped label resolution. A failure leaves resolution to
+            # fall back to unscoped lookups, so it must not fail migration.
+            pass
+    return scope_metric
+
+
 def _materialize_curated_query_override(query, resolver):
     if not query:
         return query
+    scope_metric = _curated_override_scope_metric(query, resolver)
+
+    def _call_scoped(resolve_fn, name):
+        if scope_metric is not None:
+            try:
+                return resolve_fn(name, metric_field=scope_metric)
+            except TypeError:
+                return resolve_fn(name)
+        return resolve_fn(name)
 
     def _replace(match):
         kind = match.group("kind")
@@ -6913,11 +7033,11 @@ def _materialize_curated_query_override(query, resolver):
         try:
             if kind == "control":
                 resolve = getattr(resolver, "resolve_control_field", None)
-                resolved = resolve(name) if callable(resolve) else None
+                resolved = _call_scoped(resolve, name) if callable(resolve) else None
                 return resolved or name
             if kind == "label":
                 resolve = getattr(resolver, "resolve_label", None)
-                resolved = resolve(name) if callable(resolve) else None
+                resolved = _call_scoped(resolve, name) if callable(resolve) else None
                 return resolved or name
             if kind == "metric" and prefer == "histogram":
                 # PERCENTILE() operand, typed like histogram_quantile_family_rule:
@@ -9285,6 +9405,8 @@ def _extract_variable_scope_param_filters(
     selector_match = re.search(r"\{(?P<selector>.*)\}", parts[0], re.DOTALL)
     if not selector_match:
         return [], []
+    source_metric = _extract_variable_source_metric(query_text)
+    scope_metric = _resolve_control_scope_metric(source_metric, resolver, rule_pack) or None
     filters: list[str] = []
     applied_refs: list[str] = []
     variables_by_name = variables_by_name or {}
@@ -9318,7 +9440,11 @@ def _extract_variable_scope_param_filters(
         if raw_label == "__name__":
             continue
         if resolver is not None:
-            field = resolver.resolve_control_field(raw_label) or raw_label
+            try:
+                resolved_field = resolver.resolve_control_field(raw_label, metric_field=scope_metric)
+            except TypeError:
+                resolved_field = resolver.resolve_control_field(raw_label)
+            field = resolved_field or raw_label
             field_exists = getattr(resolver, "field_exists", None)
             if field_exists is not None and field_exists(field) is False:
                 continue
@@ -9378,6 +9504,8 @@ def _extract_variable_scope_filters(
     selector_match = re.search(r"\{(?P<selector>.*)\}", parts[0], re.DOTALL)
     if not selector_match:
         return []
+    source_metric = _extract_variable_source_metric(query_text)
+    scope_metric = _resolve_control_scope_metric(source_metric, resolver, rule_pack) or None
     filters: list[str] = []
     for matcher_text in _split_top_level_csv(selector_match.group("selector")):
         matcher = _PROMQL_LABEL_MATCHER_VAR_RE.match(matcher_text)
@@ -9399,7 +9527,11 @@ def _extract_variable_scope_filters(
                 )
             continue
         if resolver is not None:
-            field = resolver.resolve_control_field(raw_label) or raw_label
+            try:
+                resolved_field = resolver.resolve_control_field(raw_label, metric_field=scope_metric)
+            except TypeError:
+                resolved_field = resolver.resolve_control_field(raw_label)
+            field = resolved_field or raw_label
             field_exists = getattr(resolver, "field_exists", None)
             if field_exists is not None and field_exists(field) is False:
                 if control_warnings is not None:
@@ -10016,6 +10148,7 @@ def _resolver_for_index(resolver, rule_pack, index_pattern):
             es_api_key=getattr(resolver, "_es_api_key", None),
             verify=getattr(resolver, "_verify", True),
             field_profile=getattr(resolver, "_field_profile", "otel"),
+            field_profile_explicit=getattr(resolver, "_field_profile_explicit", False),
         )
     return cache[index_pattern]
 

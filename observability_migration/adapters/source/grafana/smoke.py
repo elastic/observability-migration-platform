@@ -53,16 +53,22 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Validate uploaded Kibana dashboards for query errors, layout overlaps, and optional screenshots."
     )
-    parser.add_argument("--kibana-url", default="http://localhost:5601")
+    parser.add_argument(
+        "--kibana-url",
+        default=os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or "http://localhost:5601",
+    )
     parser.add_argument(
         "--kibana-api-key",
-        default=os.getenv("KIBANA_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("KIBANA_API_KEY") or os.getenv("KEY") or "",
         help="API key for Kibana saved-object requests (defaults to KIBANA_API_KEY or KEY env var).",
     )
-    parser.add_argument("--es-url", default="http://localhost:9200")
+    parser.add_argument(
+        "--es-url",
+        default=os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or "http://localhost:9200",
+    )
     parser.add_argument(
         "--es-api-key",
-        default=os.getenv("ES_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("ES_API_KEY") or os.getenv("KEY") or "",
         help="API key for Elasticsearch runtime validation (defaults to ES_API_KEY or KEY env var).",
     )
     parser.add_argument("--space-id", default="")
@@ -451,11 +457,105 @@ _MEASURE_COLUMN_TYPES = {
 }
 
 
-def _null_dimension_columns(columns, values):
+_CONCAT_ASSIGNMENT_RE = re.compile(
+    r"(?P<col>`[^`]+`|[A-Za-z_][\w.]*)\s*=\s*CONCAT\("
+)
+_COALESCE_FIELD_ARG_RE = re.compile(
+    r'^\s*COALESCE\(\s*TO_STRING\(\s*(?P<field>`[^`]+`|[A-Za-z_][\w.]*)\s*\)\s*,\s*""\s*\)\s*$'
+)
+_STRING_LITERAL_ARG_RE = re.compile(r'^\s*"(?P<lit>(?:\\.|[^"\\])*)"\s*$')
+
+
+def _iter_concat_assignments(query):
+    """Yield ``(column_name, [arg_expr, ...])`` for every ``col = CONCAT(...)`` in *query*."""
+    for match in _CONCAT_ASSIGNMENT_RE.finditer(query or ""):
+        col_name = match.group("col").strip("`")
+        pos = match.end()
+        depth = 1
+        in_str = False
+        esc = False
+        start = pos
+        args = []
+        while pos < len(query) and depth > 0:
+            ch = query[pos]
+            if esc:
+                esc = False
+            elif in_str:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        args.append(query[start:pos])
+                        break
+                elif ch == "," and depth == 1:
+                    args.append(query[start:pos])
+                    start = pos + 1
+            pos += 1
+        if depth == 0 and args:
+            yield col_name, args
+
+
+def _composite_blank_field_regexes(arg_exprs):
+    """Return ``[(field_name, blank_row_regex), ...]`` for ``COALESCE(TO_STRING(f), "")`` segments."""
+    parsed = []
+    for raw in arg_exprs:
+        field_m = _COALESCE_FIELD_ARG_RE.match(raw)
+        if field_m:
+            parsed.append(("field", field_m.group("field").strip("`")))
+            continue
+        lit_m = _STRING_LITERAL_ARG_RE.match(raw)
+        if lit_m:
+            lit = lit_m.group("lit").replace('\\"', '"').replace("\\\\", "\\")
+            parsed.append(("lit", lit))
+            continue
+        parsed.append(("expr", raw.strip()))
+
+    if not any(kind == "lit" and val != "" for kind, val in parsed):
+        return []
+
+    patterns = []
+    for idx, (kind, field_name) in enumerate(parsed):
+        if kind != "field":
+            continue
+        adj_before = idx > 0 and parsed[idx - 1][0] == "lit" and parsed[idx - 1][1] != ""
+        adj_after = (
+            idx + 1 < len(parsed)
+            and parsed[idx + 1][0] == "lit"
+            and parsed[idx + 1][1] != ""
+        )
+        if not (adj_before or adj_after):
+            continue
+        regex_parts = ["^"]
+        for k_idx, (k_kind, k_val) in enumerate(parsed):
+            if k_kind == "lit":
+                regex_parts.append(re.escape(k_val))
+            elif k_idx == idx:
+                continue
+            else:
+                regex_parts.append(".*")
+        regex_parts.append("$")
+        patterns.append((field_name, re.compile("".join(regex_parts), re.DOTALL)))
+    return patterns
+
+
+def _null_dimension_columns(columns, values, query=""):
     """Dimension columns that are null in every row while a measure has data.
 
     That shape is a label bound to a field the data does not carry: Kibana draws
     the values as one ``(null)`` series instead of one series per label value.
+    Also detects folded / composite breakdown columns (such as
+    ``_series = CONCAT(COALESCE(TO_STRING(field), ""), " - ", _series)``,
+    ``series_group = CONCAT(COALESCE(TO_STRING(field), ""), " / ", ...)``, and
+    ``slice = CONCAT(COALESCE(TO_STRING(method), ""), "[", COALESCE(TO_STRING(code), ""), "]")``)
+    whose underlying label field evaluated to ``""`` on every row (#506).
     A result with no measure values is an empty panel, not this.
     """
     if not values:
@@ -463,12 +563,34 @@ def _null_dimension_columns(columns, values):
     measure_idx = [i for i, col in enumerate(columns) if col.get("type") in _MEASURE_COLUMN_TYPES]
     if not any(i < len(row) and row[i] is not None for row in values for i in measure_idx):
         return []
-    return [
+    out = [
         col.get("name", "")
         for i, col in enumerate(columns)
         if col.get("type") in _DIMENSION_COLUMN_TYPES
         and all(i >= len(row) or row[i] is None for row in values)
     ]
+    if query:
+        dim_idx = {
+            col.get("name", ""): i
+            for i, col in enumerate(columns)
+            if col.get("type") in _DIMENSION_COLUMN_TYPES
+        }
+        for col_name, arg_exprs in _iter_concat_assignments(query):
+            idx = dim_idx.get(col_name)
+            if idx is None:
+                continue
+            for field_name, blank_re in _composite_blank_field_regexes(arg_exprs):
+                if field_name in out:
+                    continue
+                if all(
+                    idx >= len(row)
+                    or row[idx] is None
+                    or row[idx] == ""
+                    or bool(blank_re.match(str(row[idx])))
+                    for row in values
+                ):
+                    out.append(field_name)
+    return out
 
 
 def _all_measures_null(columns, values):
@@ -622,7 +744,7 @@ def validate_esql(
             "status": "pass",
             "rows": len(values),
             "columns": [column.get("name", "") for column in columns],
-            "null_columns": _null_dimension_columns(columns, values),
+            "null_columns": _null_dimension_columns(columns, values, query=materialized_query),
             "null_values": _all_measures_null(columns, values),
             "column_max_abs": _column_max_abs(columns, values),
             "error": "",
@@ -1723,10 +1845,24 @@ def inspect_dashboard(
             })
             hints = []
             for name in missing:
-                key = (name, _query_index(queries[0]))
+                # Probe the query that actually failed on this field: another
+                # panel (or sibling query) on the same index can have a
+                # different metric/filters/window, and its hint would
+                # misclassify this panel's gap. Cache only on that exact
+                # probed context so identical queries still share one probe.
+                source = next(
+                    (
+                        item
+                        for item in failing
+                        if name in {m.group(1) for m in _UNKNOWN_COLUMN_RE.finditer(item.get("error") or "")}
+                    ),
+                    failing[0],
+                )
+                hint_query = source.get("materialized_query") or queries[0]
+                key = (name, hint_query, panel_window)
                 if key not in hint_cache:
                     hint_cache[key] = binding_gap_hint(
-                        name, failing[0]["materialized_query"], es_url, timeout, kind="panel",
+                        name, hint_query, es_url, timeout, kind="panel",
                         es_api_key=es_api_key, verify=verify, dsl_filter=dashboard_filter,
                         identifier_params=identifier_params, control_values=control_values,
                         time_window=panel_window,

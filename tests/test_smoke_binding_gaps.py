@@ -239,6 +239,57 @@ class FailingPanelHintTests(unittest.TestCase):
         self.assertIn("`instance`, `labels.instance`", hint)
         self.assertIn("prometheus_native", hint)
 
+    def test_failing_panels_on_same_index_get_hints_from_their_own_query(self):
+        # Both panels fail on the same missing field and index, but only the
+        # first panel's metric has values under another spelling. Reusing the
+        # first panel's hint would misclassify the second panel's data gap.
+        target = _RemoteWriteTarget(existing=("instance", "labels.instance"))
+        real_post = target.post
+
+        def post(url, params=None, json=None, **kwargs):
+            query = json["query"]
+            if "service.instance.id" in query:
+                return _FakeResponse(
+                    {"error": {"reason": "line 1:1: Unknown column [service.instance.id]"}},
+                    status_code=400,
+                )
+            if "blocked_memory_used_bytes" in query:
+                label = _label_column(query)
+                return _FakeResponse(
+                    {
+                        "columns": [
+                            {"name": "time_bucket", "type": "date"},
+                            {"name": label, "type": "keyword"},
+                            {"name": "used", "type": "double"},
+                        ],
+                        "values": [[_TS, None, 1048576.0]],
+                    }
+                )
+            return real_post(url, params=params, json=json, **kwargs)
+
+        target.post = post
+        blocked_query = _MEMORY_QUERY.replace("redis_memory_used_bytes", "blocked_memory_used_bytes")
+        saved = {
+            "id": "d",
+            "attributes": {
+                "title": "D",
+                "panelsJSON": json.dumps(
+                    [_lens_panel(0, "Memory", _MEMORY_QUERY), _lens_panel(1, "Blocked Memory", blocked_query)]
+                ),
+            },
+        }
+        session = mock.Mock()
+        session.post.side_effect = target.post
+        with mock.patch.object(smoke.requests, "Session", return_value=session), \
+                mock.patch.object(smoke.requests, "post", side_effect=target.post), \
+                mock.patch.object(smoke.requests, "get", side_effect=target.get):
+            result = smoke.inspect_dashboard(saved, "http://es", timeout=30)
+
+        memory, blocked = result["failing_panels"]
+        self.assertIn("`instance`", memory["hints"][0])
+        self.assertNotIn("data gap", memory["hints"][0])
+        self.assertIn("data gap", blocked["hints"][0])
+
     def test_several_missing_fields_do_not_read_as_a_data_gap(self):
         query = _MEMORY_QUERY.replace("| KEEP", "| WHERE k8s.namespace.name IS NOT NULL | KEEP")
         result = self._inspect(self._target(), query)
@@ -522,6 +573,312 @@ class MergeAndGateTests(unittest.TestCase):
         self.assertEqual(uptime.runtime_rollups, ["unreadable_axis"])
         gates = [_semantic_gate(p, None, [], p.runtime_rollups) for p in panels]
         self.assertEqual(gates, ["Yellow", "Red", "Yellow"])
+
+
+_FOLDED_MEMORY_QUERY = (
+    "TS metrics-* "
+    "| WHERE (MV_COUNT(?instance) == 0 OR MV_CONTAINS(TO_STRING(?instance), service.instance.id)) "
+    "| STATS used = AVG(LAST_OVER_TIME(metrics.redis_memory_used_bytes)), "
+    "max = AVG(LAST_OVER_TIME(metrics.redis_memory_max_bytes)) "
+    "BY time_bucket = TBUCKET(75, ?_tstart, ?_tend), service.instance.id "
+    "| KEEP time_bucket, `service.instance.id`, used, max\n"
+    "| EVAL _series = [\"used\", \"max\"]\n"
+    "| MV_EXPAND _series\n"
+    "| EVAL _value = CASE(_series == \"used\", TO_DOUBLE(used), TO_DOUBLE(max)), "
+    "_series = CONCAT(COALESCE(TO_STRING(`service.instance.id`), \"\"), \" - \", _series)\n"
+    "| KEEP time_bucket, _series, _value\n"
+    "| LIMIT 1000"
+)
+
+
+class _FoldedCompositeTarget:
+    """Fake ES where `labels.instance` carries `redis-a:9121` and `service.instance.id` is null."""
+
+    def __init__(self, existing=("labels.instance", "service.instance.id")):
+        self.existing = set(existing)
+
+    def post(self, url, params=None, json=None, headers=None, timeout=None, **_kwargs):
+        query = json["query"]
+        label = _label_column(query)
+        prefix = "" if label in ("", "service.instance.id") else "redis-a:9121"
+        return _FakeResponse(
+            {
+                "columns": [
+                    {"name": "time_bucket", "type": "date"},
+                    {"name": "_series", "type": "keyword"},
+                    {"name": "_value", "type": "double"},
+                ],
+                "values": [
+                    [_TS, f"{prefix} - used", 1048576.0],
+                    [_TS, f"{prefix} - max", 2097152.0],
+                ],
+            }
+        )
+
+    def get(self, url, params=None, headers=None, timeout=None, verify=None):
+        requested = params["fields"].split(",")
+        return _FakeResponse({"fields": {name: _KEYWORD for name in requested if name in self.existing}})
+
+
+class CompositeSeriesBindingGapTests(unittest.TestCase):
+    """Issue #506: folded multi-metric breakdown (`_series = CONCAT(COALESCE(TO_STRING(split), ""), " - ", _series)`)
+    produces non-null ` - used` / ` - max` strings when `split` is null on every row."""
+
+    def test_folded_multi_metric_blank_prefix_detected_and_hinted(self):
+        target = _FoldedCompositeTarget()
+        saved = {
+            "id": "redis-folded",
+            "attributes": {
+                "title": "Redis",
+                "panelsJSON": json.dumps([_lens_panel(0, "Total Memory Usage", _FOLDED_MEMORY_QUERY)]),
+            },
+        }
+        session = mock.Mock()
+        session.post.side_effect = target.post
+        with mock.patch.object(smoke.requests, "Session", return_value=session), \
+                mock.patch.object(smoke.requests, "post", side_effect=target.post), \
+                mock.patch.object(smoke.requests, "get", side_effect=target.get):
+            result = smoke.inspect_dashboard(saved, "http://es", timeout=30)
+
+        self.assertEqual(result["status"], "has_binding_gaps")
+        [memory] = result["null_series_panels"]
+        self.assertEqual(memory["panel"], "Total Memory Usage")
+        self.assertEqual(memory["null_columns"], ["service.instance.id"])
+        [hint] = memory["hints"]
+        self.assertIn("`labels.instance`", hint)
+        self.assertIn("--field-profile prometheus_native", hint)
+
+    def test_folded_multi_metric_with_populated_prefix_is_clean(self):
+        target = _FoldedCompositeTarget()
+        valid_query = _FOLDED_MEMORY_QUERY.replace("service.instance.id", "labels.instance")
+        saved = {
+            "id": "redis-folded-ok",
+            "attributes": {
+                "title": "Redis",
+                "panelsJSON": json.dumps([_lens_panel(0, "Total Memory Usage", valid_query)]),
+            },
+        }
+        session = mock.Mock()
+        session.post.side_effect = target.post
+        with mock.patch.object(smoke.requests, "Session", return_value=session), \
+                mock.patch.object(smoke.requests, "post", side_effect=target.post), \
+                mock.patch.object(smoke.requests, "get", side_effect=target.get):
+            result = smoke.inspect_dashboard(saved, "http://es", timeout=30)
+
+        self.assertEqual(result["status"], "clean")
+        self.assertEqual(result["null_series_panels"], [])
+
+    def test_composite_series_group_blank_leading_or_trailing_field_detected(self):
+        query = (
+            "TS metrics-* | STATS v = AVG(RATE(metrics.x)) BY time_bucket = TBUCKET(1 minute), "
+            "`service.instance.id`, `service.name` "
+            '| EVAL series_group = CONCAT(COALESCE(TO_STRING(`service.instance.id`), ""), " / ", '
+            'COALESCE(TO_STRING(`service.name`), "")) | KEEP time_bucket, series_group, v'
+        )
+        columns = [
+            {"name": "time_bucket", "type": "date"},
+            {"name": "series_group", "type": "keyword"},
+            {"name": "v", "type": "double"},
+        ]
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, " / redis", 1.0], [_TS, " / redis", 2.0]],
+                query=query,
+            ),
+            ["service.instance.id"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, "redis-a:9121 / ", 1.0]],
+                query=query,
+            ),
+            ["service.name"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, " / ", 1.0]],
+                query=query,
+            ),
+            ["service.instance.id", "service.name"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, "redis-a:9121 / redis", 1.0]],
+                query=query,
+            ),
+            [],
+        )
+
+    def test_composite_partial_non_blank_empty_and_null_measure_edge_cases(self):
+        columns = [
+            {"name": "time_bucket", "type": "date"},
+            {"name": "_series", "type": "keyword"},
+            {"name": "_value", "type": "double"},
+        ]
+        # Partial non-blank: one row has a blank prefix, another row has a real
+        # label value -> NOT a broken field binding!
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, " - used", 10.0], [_TS, "redis-a:9121 - used", 20.0]],
+                query=_FOLDED_MEMORY_QUERY,
+            ),
+            [],
+        )
+        # Empty result set -> classified as empty, not null_series.
+        self.assertEqual(
+            smoke._null_dimension_columns(columns, [], query=_FOLDED_MEMORY_QUERY),
+            [],
+        )
+        # All measure values None -> classified as empty, not null_series.
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                columns,
+                [[_TS, " - used", None], [_TS, " - max", None]],
+                query=_FOLDED_MEMORY_QUERY,
+            ),
+            [],
+        )
+
+    def test_three_part_and_bracketed_composite_breakdowns_detect_any_blank_segment(self):
+        # 3-field composite breakdown (`a / b / c`) where middle or outer segments are blank.
+        three_part_query = (
+            "TS metrics-* | STATS v = AVG(RATE(metrics.x)) "
+            "BY time_bucket = TBUCKET(1 minute), `k8s.namespace.name`, `service.name`, `service.instance.id` "
+            '| EVAL series_group = CONCAT(COALESCE(TO_STRING(`k8s.namespace.name`), ""), " / ", '
+            'COALESCE(TO_STRING(`service.name`), ""), " / ", '
+            'COALESCE(TO_STRING(`service.instance.id`), "")) '
+            "| KEEP time_bucket, series_group, v"
+        )
+        sg_cols = [
+            {"name": "time_bucket", "type": "date"},
+            {"name": "series_group", "type": "keyword"},
+            {"name": "v", "type": "double"},
+        ]
+        # Only middle segment (`service.name`) is blank on every row:
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                sg_cols,
+                [[_TS, "prod /  / redis-a:9121", 1.0], [_TS, "staging /  / redis-b:9121", 2.0]],
+                query=three_part_query,
+            ),
+            ["service.name"],
+        )
+        # All three segments blank:
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                sg_cols,
+                [[_TS, " /  / ", 1.0]],
+                query=three_part_query,
+            ),
+            ["k8s.namespace.name", "service.name", "service.instance.id"],
+        )
+
+        # Bracketed composite (`method[code]` as in curated `grafana_17347_traefik`):
+        traefik_query = (
+            "TS metrics-* | STATS requests = SUM(RATE(metrics.traefik_requests_total)) "
+            "BY time_bucket = TBUCKET(1 minute), `http.request.method`, `http.response.status_code` "
+            '| EVAL slice = CONCAT(COALESCE(TO_STRING(`http.request.method`), ""), "[", '
+            'COALESCE(TO_STRING(`http.response.status_code`), ""), "]") '
+            "| KEEP time_bucket, slice, requests"
+        )
+        slice_cols = [
+            {"name": "time_bucket", "type": "date"},
+            {"name": "slice", "type": "keyword"},
+            {"name": "requests", "type": "double"},
+        ]
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                slice_cols,
+                [[_TS, "GET[]", 5.0], [_TS, "POST[]", 2.0]],
+                query=traefik_query,
+            ),
+            ["http.response.status_code"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                slice_cols,
+                [[_TS, "[200]", 5.0], [_TS, "[500]", 1.0]],
+                query=traefik_query,
+            ),
+            ["http.request.method"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                slice_cols,
+                [[_TS, "[]", 5.0]],
+                query=traefik_query,
+            ),
+            ["http.request.method", "http.response.status_code"],
+        )
+        self.assertEqual(
+            smoke._null_dimension_columns(
+                slice_cols,
+                [[_TS, "GET[200]", 5.0]],
+                query=traefik_query,
+            ),
+            [],
+        )
+
+    def test_folded_memory_smoke_merges_into_panel_runtime_rollups_and_yellow_gate(self):
+        target = _FoldedCompositeTarget()
+        # Control returns only `[[".*"]]` (0 real options because `service.instance.id` is null) -> empty_controls!
+        def _post(url, params=None, json=None, headers=None, timeout=None, **_kwargs):
+            q = json["query"]
+            if "MV_APPEND" in q:
+                return _FakeResponse(
+                    {"columns": [{"name": "service.instance.id", "type": "keyword"}], "values": [[".*"]]}
+                )
+            return target.post(url, params=params, json=json, headers=headers, timeout=timeout)
+
+        saved = {
+            "id": "redis-folded-merge",
+            "attributes": {
+                "title": "Redis",
+                "panelsJSON": json.dumps([_lens_panel(0, "Total Memory Usage", _FOLDED_MEMORY_QUERY)]),
+                "pinned_panels": {
+                    "panels": {
+                        "c1": {
+                            "type": "esql_control",
+                            "config": {
+                                "title": "instance",
+                                "variable_name": "instance",
+                                "esql_query": _CONTROL_QUERY,
+                            },
+                        }
+                    }
+                },
+            },
+        }
+        session = mock.Mock()
+        session.post.side_effect = _post
+        with mock.patch.object(smoke.requests, "Session", return_value=session), \
+                mock.patch.object(smoke.requests, "post", side_effect=_post), \
+                mock.patch.object(smoke.requests, "get", side_effect=target.get):
+            dash_smoke = smoke.inspect_dashboard(saved, "http://es", timeout=30)
+
+        panel_summary = SimpleNamespace(
+            title="Total Memory Usage",
+            status="migrated",
+            runtime_rollups=[],
+        )
+        dash_result = SimpleNamespace(
+            dashboard_title="Redis",
+            kibana_saved_object_id="redis-folded-merge",
+            panel_results=[panel_summary],
+        )
+        summary = merge_smoke_into_results([dash_result], {"dashboards": [dash_smoke]})
+        self.assertEqual(summary["null_series"], 1)
+        self.assertEqual(summary["control_unbound"], 1)
+        self.assertEqual(panel_summary.runtime_rollups, ["null_series", "control_unbound"])
+        self.assertEqual(
+            _semantic_gate(panel_summary, None, [], panel_summary.runtime_rollups),
+            "Yellow",
+        )
 
 
 if __name__ == "__main__":

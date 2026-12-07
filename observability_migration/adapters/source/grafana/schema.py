@@ -835,6 +835,43 @@ class SchemaResolver:
                 if not self._field_cache or field_name in self._field_cache:
                     return field_name, "profile_plan"
             return candidates[0], "profile_plan"
+        # On a mixed cluster where co-occurrence returned 0 rows (or errored)
+        # so `_resolve_label_scoped_to_metric` could not break ties, prefer a
+        # live-verified `labels.<x>` / `prometheus.labels.<x>` field BEFORE
+        # falling back to an unrelated index-global OTel `_discovered_mappings`
+        # entry (`service.instance.id` from another stream) whenever:
+        #   - `--field-profile auto` was requested, OR
+        #   - `--field-profile` was left implicit and `metric_field` is already
+        #     a live Prometheus-namespaced metric (`metrics.*` / `prometheus.*`).
+        if self.has_field_capabilities():
+            metric_str = str(metric_field or "")
+            if self._field_profile == "auto":
+                ns_candidates: tuple[str, ...] = (
+                    f"labels.{label}",
+                    f"prometheus.labels.{label}",
+                )
+            elif (
+                not self._field_profile_explicit
+                and metric_str in (self._field_cache or {})
+                and (
+                    label in self._discovered_mappings
+                    or bool(
+                        self._candidate_fields(label)
+                        and self._candidate_fields(label)[0] != label
+                    )
+                )
+            ):
+                if metric_str.startswith("metrics."):
+                    ns_candidates = (f"labels.{label}",)
+                elif metric_str.startswith("prometheus."):
+                    ns_candidates = (f"prometheus.labels.{label}",)
+                else:
+                    ns_candidates = ()
+            else:
+                ns_candidates = ()
+            for ns_field in ns_candidates:
+                if self.is_searchable_field(ns_field) or self.is_aggregatable_field(ns_field):
+                    return ns_field, "live_caps"
         # Otherwise, fall back to OTEL/Prometheus normalization candidates.
         if label in self._discovered_mappings:
             return self._discovered_mappings[label], "discovered"
@@ -892,6 +929,14 @@ class SchemaResolver:
             candidates.append(f"prometheus.labels.{label}")
         elif profile == "prometheus_native":
             candidates.append(f"labels.{label}")
+        elif not self._field_profile_explicit or self._field_profile == "auto":
+            # When the operator did not explicitly assert `--field-profile otel`,
+            # exact Prometheus label namespaces beat collector/host OTel resource
+            # attributes (`service.instance.id`, `host.name`) if both co-occur on
+            # the metric's documents (e.g. OTel Collector / Agent scrape into a
+            # mixed `metrics-*` cluster).
+            candidates.append(f"labels.{label}")
+            candidates.append(f"prometheus.labels.{label}")
         candidates.extend(self._candidate_fields(label))
         candidates.append(f"labels.{label}")
         candidates.append(f"prometheus.labels.{label}")
@@ -1047,34 +1092,53 @@ class SchemaResolver:
         query = (
             f"FROM {self._index_pattern} "
             f"| WHERE `{metric_field}` IS NOT NULL "
-            f"| STATS {stats} | LIMIT 1"
+            f"| STATS {stats}, _m = COUNT(*) | LIMIT 1"
         )
-        try:
+        headers = {**self._es_headers(), "Content-Type": "application/json"}
+        recent_filter = {"range": {"@timestamp": {"gte": "now-24h"}}}
+
+        def _post_probe(payload):
             resp = requests.post(
                 f"{self._es_url}/_query",
                 params={"format": "json"},
-                json={"query": query},
-                headers={**self._es_headers(), "Content-Type": "application/json"},
+                json=payload,
+                headers=headers,
                 timeout=10,
                 verify=self._verify,
             )
             if resp.status_code != 200:
-                return None
+                return None, None
             body = resp.json()
             values = body.get("values") or []
             if not values or not values[0]:
-                return {candidate: False for candidate in candidates}
+                return {candidate: False for candidate in candidates}, None
             row = values[0]
             by_alias = {}
             for idx, column in enumerate(body.get("columns") or []):
                 if idx < len(row):
                     by_alias[column.get("name")] = row[idx]
-            result = {}
+            parsed = {}
             for idx, (alias, candidate) in enumerate(aliases.items()):
                 # Prefer the column-name mapping; fall back to positional order
                 # when the response omits `columns`.
                 count = by_alias.get(alias) if by_alias else (row[idx] if idx < len(row) else None)
-                result[candidate] = (count or 0) > 0
+                parsed[candidate] = (count or 0) > 0
+            metric_rows = (by_alias.get("_m") or 0) if "_m" in by_alias else None
+            return parsed, metric_rows
+
+        try:
+            # Bound the initial probe to recent documents (`now-24h`) so stale
+            # backing indices in wildcard patterns like `metrics-*` with historic
+            # mapping conflicts do not fail the query with HTTP 400. If the
+            # recent window contains 0 rows for `metric_field`, retry once
+            # unfiltered so older/static datasets still resolve co-occurrence.
+            result, metric_rows = _post_probe({"query": query, "filter": recent_filter})
+            if result is None:
+                return None
+            if metric_rows == 0 and not any(result.values()):
+                unfiltered_result, _ = _post_probe({"query": query})
+                if unfiltered_result is not None:
+                    return unfiltered_result
             return result
         except Exception:
             return None

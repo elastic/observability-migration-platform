@@ -393,13 +393,17 @@ def _build_alert_schema_resolver(args):
 
         rule_pack = _load_configured_rule_pack(args)
         _apply_native_promql_to_rule_pack(rule_pack, args)
+        explicit_kw: dict[str, Any] = {}
+        if hasattr(args, "field_profile_explicit"):
+            explicit_kw["field_profile_explicit"] = bool(args.field_profile_explicit)
         return SchemaResolver(
             rule_pack,
             es_url=getattr(args, "es_url", "") or None,
             index_pattern=getattr(args, "esql_index", "") or getattr(args, "data_view", "") or None,
             es_api_key=getattr(args, "es_api_key", "") or None,
             verify=_resolve_tls_from_args(args),
-            field_profile=getattr(args, "field_profile", "otel"),
+            field_profile=getattr(args, "field_profile", None),
+            **explicit_kw,
         )
     except Exception:
         return None

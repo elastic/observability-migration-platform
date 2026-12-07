@@ -1674,12 +1674,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--es-url",
-        default=os.getenv("ELASTICSEARCH_ENDPOINT", os.getenv("ES_URL", "")),
+        default=os.getenv("ELASTICSEARCH_ENDPOINT") or os.getenv("ES_URL") or "",
         help="Elasticsearch URL for live target field discovery",
     )
     parser.add_argument(
         "--es-api-key",
-        default=os.getenv("ES_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("ES_API_KEY") or os.getenv("KEY") or "",
         help="API key for Elasticsearch (defaults to ES_API_KEY or KEY env var)",
     )
     parser.add_argument(
@@ -1739,12 +1739,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--kibana-url",
-        default=os.getenv("KIBANA_ENDPOINT", os.getenv("KIBANA_URL", "")),
+        default=os.getenv("KIBANA_ENDPOINT") or os.getenv("KIBANA_URL") or "",
         help="Kibana URL for upload",
     )
     parser.add_argument(
         "--kibana-api-key",
-        default=os.getenv("KIBANA_API_KEY", os.getenv("KEY", "")),
+        default=os.getenv("KIBANA_API_KEY") or os.getenv("KEY") or "",
         help="API key for Kibana upload (defaults to KIBANA_API_KEY or KEY env var)",
     )
     parser.add_argument(
