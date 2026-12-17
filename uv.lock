@@ -550,7 +550,7 @@ wheels = [
 
 [[package]]
 name = "elastic-observability-migration"
-version = "1.4.1"
+version = "1.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "grafana-client" },
