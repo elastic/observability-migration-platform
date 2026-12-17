@@ -5,6 +5,8 @@ import re
 import unittest
 from pathlib import Path
 
+from observability_migration._version import read_project_version
+
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_README = ROOT / "README.md"
 COMMAND_CONTRACT = ROOT / "docs" / "command-contract.md"
@@ -218,9 +220,10 @@ class CommandContractDocTests(unittest.TestCase):
             "python3 -m venv .venv",
             text,
         )
+        version = read_project_version(ROOT)
         self.assertIn(
             "PKG='elastic-observability-migration[all]@git+https://"
-            "github.com/elastic/observability-migration-platform.git@v1.4.0'\n"
+            f"github.com/elastic/observability-migration-platform.git@v{version}'\n"
             'uvx --from "$PKG" obs-migrate doctor',
             text,
         )
