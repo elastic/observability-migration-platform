@@ -68,6 +68,23 @@ Links, annotations, transformations, and legacy alert tasks are derived from
 dashboard JSON during migration. They are not fetched as separate first-class
 Grafana API assets in the current migration surface.
 
+### File Export Scope
+
+File-based dashboard extraction (`--input-mode files`) reads `*.json` files and
+only recognizes a dashboard document with a top-level `panels` or `rows` key,
+or a `{"dashboard": {...}}` API wrapper.
+
+In Grafana's Export dialog, use the default export: **Model = Classic** and
+**JSON** format. There is no need to open Advanced options.
+
+- The V1 resource and V2 resource export models, and YAML exports, wrap the
+  dashboard body under `apiVersion`/`kind`/`metadata`/`spec`. They are not
+  supported and are skipped, surfacing only as
+  `no Grafana dashboards found ... expected top-level 'panels' or 'rows' key`.
+- The "Share dashboard with another instance" / "Export for sharing
+  externally" toggles do not affect migration output; they only swap datasource
+  `uid`/`name` for a placeholder in report metadata.
+
 ## Execution Pipeline
 
 The dedicated Grafana CLI is not just a translator. It is the most complete
