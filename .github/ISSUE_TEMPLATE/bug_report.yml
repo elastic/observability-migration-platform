@@ -9,13 +9,16 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use this public form by default. If reproducing needs customer dashboards, real telemetry, internal
-        hostnames or instance details, do **not** paste them here; file in the private repo instead
-        (Elastic staff / invited collaborators):
-        https://github.com/elastic/observability-migration-platform-tools/issues/new?template=migration_bug.yml
+        Please fill every required field; each one says how to get the information. A report with all of it
+        can usually be diagnosed without a back-and-forth.
 
-        Either way, remove API keys, tokens and customer data from everything you attach.
-        For docs or repo-structure problems use the "Docs / repo issue" form.
+        **Sensitive data:** remove API keys, tokens, internal hostnames and customer data from everything you attach.
+        If reproducing needs something you cannot share publicly (customer dashboards, real telemetry), say so in the
+        summary and attach only what is safe. A maintainer will arrange a private channel for the rest.
+
+        **Elastic staff testing:** also open the companion internal report and put this issue's URL in it.
+
+        For documentation or repo problems use the "Docs / repo issue" form.
   - type: dropdown
     id: source
     attributes:
@@ -47,14 +50,16 @@ body:
     id: command
     attributes:
       label: Exact obs-migrate command
-      description: Full command line with all flags (--field-profile, --data-view, --esql-index, --es-url, --upload, --smoke ...). Redact secrets.
+      description: The full command you ran, copied from your shell history, with every flag (--field-profile, --data-view, --esql-index, --es-url, --upload, --smoke ...). Replace API keys with `<redacted>`.
       render: shell
     validations: {required: true}
   - type: textarea
     id: versions
     attributes:
       label: Versions
-      description: Output of `obs-migrate doctor`, plus Elastic Stack / Kibana version (with build if a snapshot) and Grafana or Datadog version.
+      description: |
+        Paste the output of `obs-migrate doctor`, then add the Elastic Stack / Kibana version (with the build if it is a snapshot)
+        and the Grafana or Datadog version.
       render: text
     validations: {required: true}
   - type: dropdown
@@ -77,7 +82,9 @@ body:
     id: profile
     attributes:
       label: --field-profile used, and what the run detected
-      description: e.g. "requested prometheus_native, detected prometheus_native" or "auto, ambiguous -> otel".
+      description: |
+        Find the `planned_schema_profile=` and `detected_schema_profile=` lines in the run output.
+        Example: "planned prometheus_native, detected prometheus_native", or "auto, ambiguous -> otel".
     validations: {required: true}
   - type: dropdown
     id: feed
@@ -105,40 +112,49 @@ body:
     id: datastream
     attributes:
       label: Target data stream / index
-      description: e.g. metrics-generic.prometheus-default
+      description: The data stream or index your panels query, as passed to --data-view / --esql-index (e.g. metrics-generic.prometheus-default).
     validations: {required: true}
   - type: textarea
     id: source_evidence
     attributes:
       label: Source side
       description: |
-        (a) Dashboard JSON or Grafana.com ID + revision, (b) screenshot of the source panel,
-        (c) the source panel's value or query result, with the time range and control selections used.
+        Attach three things:
+        1. The dashboard JSON (Grafana: Share > Export > JSON; Datadog: the dashboard JSON), or the Grafana.com ID and revision.
+        2. A screenshot of the failing panel in the source tool, with the time range and variable selections visible.
+        3. The panel's value or query result at that same time range (Grafana: panel menu > Inspect > Data or Query).
     validations: {required: true}
   - type: textarea
     id: tool_output
     attributes:
       label: Migration output
       description: |
-        Attach the whole output directory (zipped), not only console output: `native/*.native.json`, `ir/*.ir.json`,
-        `migration_summary.md`, `uploaded_dashboard_smoke_report.json`. Paste the console output here too.
+        Zip and attach the whole directory you passed as `--output-dir` (not only the console output). It contains
+        `native/*.native.json`, `ir/*.ir.json`, `migration_summary.md` and `uploaded_dashboard_smoke_report.json`,
+        which show whether the translation or Kibana is at fault. Also paste the console output of the run.
     validations: {required: true}
   - type: textarea
     id: kibana_evidence
     attributes:
       label: Kibana side
       description: |
-        (a) Screenshot in a fresh view-mode session (clear dashboard edit state first), with time range and control selections visible.
-        (b) The failing panel's query run directly against `POST /_query` (same time range and control values), with its result or error.
+        1. A screenshot of the dashboard in view mode in a fresh browser session (clear any dashboard edit state first),
+           with the time range and control selections visible.
+        2. The failing panel's query run directly against Elasticsearch. Copy the panel's ES|QL (or PROMQL) from
+           `native/*.native.json`, then run it with the same time range and control values:
+           `curl -s "$ES_URL/_query?format=txt" -H 'content-type: application/json' -d '{"query": "<panel query>"}'`
+           Paste the result or error. If this returns data but the panel is empty, say so.
     validations: {required: true}
   - type: textarea
     id: target_data
     attributes:
       label: Target data
       description: |
-        For the metrics and labels used by the failing panel: `_field_caps` output, the mapping if available, and one redacted sample document.
-        Also the same series as the source sees it (name + labels) next to the Elasticsearch fields and labels, same time range.
-        Say whether data already existed when `migrate`/`upload` ran.
+        For the metrics and labels the failing panel uses, provide:
+        1. Field caps: `curl -s "$ES_URL/<data-stream>/_field_caps?fields=<field1>,<field2>"`
+        2. One redacted sample document: `FROM <data-stream> | WHERE <metric-field> IS NOT NULL | LIMIT 1` via `_query`.
+        3. The same series as the source sees it (name + labels) next to the Elasticsearch field and label names, for the same time range.
+        4. Whether data already existed when `migrate` / `upload` ran.
     validations: {required: true}
   - type: textarea
     id: logs

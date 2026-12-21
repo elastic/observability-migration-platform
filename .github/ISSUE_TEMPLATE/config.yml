@@ -2,7 +2,3 @@
 # SPDX-License-Identifier: Elastic-2.0
 
 blank_issues_enabled: false
-contact_links:
-  - name: Report a bug that needs sensitive data (private)
-    url: https://github.com/elastic/observability-migration-platform-tools/issues/new?template=migration_bug.yml
-    about: Elastic employees and invited collaborators only. Use this instead of a public issue when reproducing needs customer dashboards, real data, hostnames or credentials-adjacent output. Requires access to the private repo.
