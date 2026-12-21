@@ -1,0 +1,154 @@
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one or more contributor license agreements.
+# SPDX-License-Identifier: Elastic-2.0
+
+name: Bug report
+description: A migrated dashboard, panel or alert is empty, wrong, errors, or fails to upload
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this public form by default. If reproducing needs customer dashboards, real telemetry, internal
+        hostnames or instance details, do **not** paste them here; file in the private repo instead
+        (Elastic staff / invited collaborators):
+        https://github.com/elastic/observability-migration-platform-tools/issues/new?template=migration_bug.yml
+
+        Either way, remove API keys, tokens and customer data from everything you attach.
+        For docs or repo-structure problems use the "Docs / repo issue" form.
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source
+      options: [Grafana, Datadog]
+    validations: {required: true}
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Symptom
+      options:
+        - Runtime error in a panel (paste the exact message below)
+        - Panel is empty / "No results found"
+        - Panel shows wrong values
+        - '"Migration Required" or panel fails to load in Kibana'
+        - Control/variable does nothing or shows no options
+        - Layout, axis, colour or format problem
+        - Upload rejected / failed
+        - Reported migrated/Green but renders wrong
+        - Other
+    validations: {required: true}
+  - type: textarea
+    id: summary
+    attributes:
+      label: What is wrong, and what did you expect?
+      description: Name the dashboard and the specific panel(s). Include the verbatim error text if any.
+    validations: {required: true}
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact obs-migrate command
+      description: Full command line with all flags (--field-profile, --data-view, --esql-index, --es-url, --upload, --smoke ...). Redact secrets.
+      render: shell
+    validations: {required: true}
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `obs-migrate doctor`, plus Elastic Stack / Kibana version (with build if a snapshot) and Grafana or Datadog version.
+      render: text
+    validations: {required: true}
+  - type: dropdown
+    id: ingest
+    attributes:
+      label: How do metrics reach Elasticsearch?
+      description: |
+        This decides the correct --field-profile. Check the "planned/detected schema profile" lines in the run output
+        and `profile_mismatch` / `suggested_field_profile` in required_target_contract.json.
+      options:
+        - Prometheus remote write to Elasticsearch /_prometheus/api/v1/write (prometheus_native)
+        - Elastic Agent / Fleet Prometheus remote write, typed leaves (prometheus_remote_write)
+        - Metricbeat Prometheus remote write, untyped (prometheus_metrics)
+        - OpenTelemetry Collector (otel)
+        - Datadog metrics via Elastic Agent integration (elastic_agent)
+        - Custom pipeline, raw source names kept (passthrough)
+        - Other / not sure
+    validations: {required: true}
+  - type: input
+    id: profile
+    attributes:
+      label: --field-profile used, and what the run detected
+      description: e.g. "requested prometheus_native, detected prometheus_native" or "auto, ambiguous -> otel".
+    validations: {required: true}
+  - type: dropdown
+    id: feed
+    attributes:
+      label: Is Elasticsearch fed from the same source as Grafana/Datadog?
+      description: Values only match when both read the same scrapes. A parallel pipeline can legitimately differ.
+      options:
+        - Same upstream feed (e.g. one Prometheus feeds Grafana and remote-writes to Elastic)
+        - Parallel pipelines (separate collectors/agents feed each side)
+        - Not sure
+    validations: {required: true}
+  - type: textarea
+    id: pipeline
+    attributes:
+      label: Data pipeline details
+      description: |
+        - Source datasource type and version (Prometheus / Mimir / Thanos / VictoriaMetrics / Loki / Elasticsearch / CloudWatch / Datadog ...)
+        - Exporter or agent producing the metrics, and its version
+        - Scrape interval; scrape relabel_configs / metric_relabel_configs; recording rules the failing panel depends on
+        - Elastic side: write_relabel_configs, Agent/collector version, ingest pipelines that rename fields
+        - How the dashboard variables are defined (e.g. label_values(...), datasource variable)
+      render: text
+    validations: {required: true}
+  - type: input
+    id: datastream
+    attributes:
+      label: Target data stream / index
+      description: e.g. metrics-generic.prometheus-default
+    validations: {required: true}
+  - type: textarea
+    id: source_evidence
+    attributes:
+      label: Source side
+      description: |
+        (a) Dashboard JSON or Grafana.com ID + revision, (b) screenshot of the source panel,
+        (c) the source panel's value or query result, with the time range and control selections used.
+    validations: {required: true}
+  - type: textarea
+    id: tool_output
+    attributes:
+      label: Migration output
+      description: |
+        Attach the whole output directory (zipped), not only console output: `native/*.native.json`, `ir/*.ir.json`,
+        `migration_summary.md`, `uploaded_dashboard_smoke_report.json`. Paste the console output here too.
+    validations: {required: true}
+  - type: textarea
+    id: kibana_evidence
+    attributes:
+      label: Kibana side
+      description: |
+        (a) Screenshot in a fresh view-mode session (clear dashboard edit state first), with time range and control selections visible.
+        (b) The failing panel's query run directly against `POST /_query` (same time range and control values), with its result or error.
+    validations: {required: true}
+  - type: textarea
+    id: target_data
+    attributes:
+      label: Target data
+      description: |
+        For the metrics and labels used by the failing panel: `_field_caps` output, the mapping if available, and one redacted sample document.
+        Also the same series as the source sees it (name + labels) next to the Elasticsearch fields and labels, same time range.
+        Say whether data already existed when `migrate`/`upload` ran.
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Kibana / Elasticsearch logs (upload failures or crashes)
+      description: Relevant lines only. Check the containers or pods were not OOM-killed first.
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction
+      options:
+        - label: I removed API keys, tokens, internal hostnames and customer data from everything attached.
+          required: true
