@@ -47,11 +47,27 @@ Which dashboard and panel, and what is wrong (verbatim error text if any).
 - Kibana / Elasticsearch version (build if snapshot):
 - Grafana / Datadog version:
 
+## Data pipeline
+- Source datasource type and version (Prometheus / Mimir / Thanos / VictoriaMetrics / Loki / Elasticsearch / Datadog / other):
+- Exporter or agent producing the metrics, and its version:
+- Scrape interval, scrape relabeling, and any recording rules the failing panel depends on:
+- How metrics reach Elasticsearch (pick one):
+  - [ ] Elasticsearch `/_prometheus/api/v1/write` (`prometheus_native`)
+  - [ ] Elastic Agent / Fleet Prometheus remote write, typed (`prometheus_remote_write`)
+  - [ ] Metricbeat Prometheus remote write, untyped (`prometheus_metrics`)
+  - [ ] OpenTelemetry Collector (`otel`)
+  - [ ] Datadog via Elastic Agent integration (`elastic_agent`)
+  - [ ] Custom pipeline, raw names kept (`passthrough`)
+  - [ ] Other / not sure
+- `--field-profile` used, and the planned/detected profile lines from the run output (`profile_mismatch` / `suggested_field_profile` in `required_target_contract.json`):
+- Remote-write relabeling, Agent/collector version, ingest pipelines that rename fields:
+- Is Elasticsearch fed from the same upstream as Grafana/Datadog, or a parallel pipeline?
+
 ## Target data
-- How metrics reach Elasticsearch (Prometheus remote write / Fleet / Metricbeat / OTel / Datadog / other):
 - Data stream or index:
 - Did data exist when `migrate`/`upload` ran?
 - `_field_caps` for the fields the failing panel uses, and one redacted sample document:
+- The same series as the source sees it (name + labels) next to the Elasticsearch fields and labels, same time range:
 
 ## Evidence
 - Source: dashboard JSON (or Grafana.com ID + revision), source panel screenshot, panel value with time range and control selections:
