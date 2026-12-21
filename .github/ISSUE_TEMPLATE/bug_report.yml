@@ -46,6 +46,37 @@ body:
       label: What is wrong, and what did you expect?
       description: Name the dashboard and the specific panel(s). Include the verbatim error text if any.
     validations: {required: true}
+  - type: markdown
+    attributes:
+      value: |
+        ### Reproduce with one dashboard JSON
+        Run this with your own values, then paste the command you actually ran in the next field.
+        ```bash
+        mkdir -p grafana && cp <DASHBOARD_JSON> grafana/
+
+        uvx --from 'elastic-observability-migration[all]==<VERSION>' obs-migrate migrate \
+          --source grafana --input-mode files --input-dir ./grafana \
+          --output-dir ./out \
+          --field-profile <FIELD_PROFILE> \
+          --es-url <ES_URL> --es-api-key "$ES_API_KEY" \
+          --data-view <DATA_STREAM> --esql-index <DATA_STREAM> \
+          --kibana-url <KIBANA_URL> --kibana-api-key "$KIBANA_API_KEY" \
+          --upload --smoke
+        ```
+        | Placeholder | Put here |
+        |---|---|
+        | `<DASHBOARD_JSON>` | Path to the exported dashboard JSON (Grafana: Share > Export > JSON). It is copied into its own folder because `--input-dir` takes a directory. |
+        | `<VERSION>` | The `obs-migrate` version you are reporting against (`obs-migrate doctor` prints it). Drop the `==<VERSION>` pin to test the latest release. |
+        | `<FIELD_PROFILE>` | The layout of your Elastic data: `prometheus_native`, `prometheus_remote_write`, `prometheus_metrics`, `otel` (default) or `passthrough`. See the ingest question below. Avoid `auto` if the index may be empty. |
+        | `<ES_URL>` | Your Elasticsearch endpoint. It lets the tool read live fields and values; without it control defaults and axis formats are guessed. |
+        | `<DATA_STREAM>` | The concrete data stream your metrics are in, e.g. `metrics-generic.prometheus-default`. Avoid `metrics-*`, which can match unrelated streams. |
+        | `<KIBANA_URL>` | The Kibana you open the dashboard in. |
+        | `$ES_API_KEY`, `$KIBANA_API_KEY` | API keys exported as environment variables. Never paste real keys into the command or this issue. |
+
+        `--upload --smoke` uploads the dashboard and re-runs every uploaded panel query. Paste the "Smoke summary" block.
+        No data in Elasticsearch yet? Drop `--upload --smoke` and run `obs-migrate upload --artifact-dir ./out/dashboards --kibana-url <KIBANA_URL> --es-url <ES_URL>` once data exists.
+        This is the Grafana form; for Datadog use `--source datadog` and its own flags and profiles.
+
   - type: textarea
     id: command
     attributes:
@@ -67,8 +98,9 @@ body:
     attributes:
       label: How do metrics reach Elasticsearch?
       description: |
-        This decides the correct --field-profile. Check the "planned/detected schema profile" lines in the run output
-        and `profile_mismatch` / `suggested_field_profile` in required_target_contract.json.
+        This decides the correct --field-profile. If you passed --es-url, the run output prints `planned_schema_profile=`,
+        `detected_schema_profile=` and `profile_mismatch=yes` when they disagree; `required_target_contract.json` in the output
+        directory may carry a `suggested_field_profile`.
       options:
         - Prometheus remote write to Elasticsearch /_prometheus/api/v1/write (prometheus_native)
         - Elastic Agent / Fleet Prometheus remote write, typed leaves (prometheus_remote_write)
@@ -83,7 +115,7 @@ body:
     attributes:
       label: --field-profile used, and what the run detected
       description: |
-        Find the `planned_schema_profile=` and `detected_schema_profile=` lines in the run output.
+        Find the `planned_schema_profile=` and `detected_schema_profile=` lines in the run output (printed when you passed `--es-url`; write "not printed" otherwise).
         Example: "planned prometheus_native, detected prometheus_native", or "auto, ambiguous -> otel".
     validations: {required: true}
   - type: dropdown
