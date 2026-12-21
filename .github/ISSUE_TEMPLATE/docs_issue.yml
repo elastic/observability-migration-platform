@@ -1,0 +1,18 @@
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one or more contributor license agreements.
+# SPDX-License-Identifier: Elastic-2.0
+
+name: Docs / repo issue
+description: A problem in the documentation or repository structure (not a migration result)
+title: "[Docs] "
+labels: ["documentation"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong or missing?
+      description: Link the page or path.
+    validations: {required: true}
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
